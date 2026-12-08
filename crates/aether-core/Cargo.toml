@@ -1,0 +1,28 @@
+[package]
+name = "aether-core"
+description = "Core inspection, safe extraction, atomic install/rollback, SQLite registry, and GitHub update engine for AetherInstall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+bzip2.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+regex.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+walkdir.workspace = true
+xz2.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

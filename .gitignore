@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+*.swp
+*.swo
+.DS_Store
+.env
+pkg/
+src/*.tar.gz
+*.pkg.tar.zst

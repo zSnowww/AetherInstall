@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aether-core",
+    "crates/aether-cli",
+    "crates/aether-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+authors = ["zSnowww <https://github.com/zSnowww>"]
+repository = "https://github.com/zSnowww/AetherInstall"
+homepage = "https://github.com/zSnowww/AetherInstall"
+keywords = ["linux", "installer", "tar", "appimage", "xdg"]
+categories = ["command-line-utilities", "gui"]
+
+[workspace.dependencies]
+aether-core = { path = "crates/aether-core" }
+bzip2 = "0.6"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+gtk4 = { version = "0.11", features = ["v4_14"] }
+libadwaita = { version = "0.9", features = ["v1_5"] }
+regex = "1"
+rusqlite = "0.43"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+thiserror = "2"
+ureq = "3"
+walkdir = "2"
+xz2 = "0.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+zstd = "0.14"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

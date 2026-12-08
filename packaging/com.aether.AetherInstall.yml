@@ -1,0 +1,29 @@
+app-id: com.aether.AetherInstall
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: aether-install
+finish-args:
+  - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
+  - --share=network
+  - --filesystem=home
+modules:
+  - name: aether-install
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/aether-install/cargo
+    build-commands:
+      - cargo build --release --workspace
+      - install -Dm755 target/release/aether-install /app/bin/aether-install
+      - install -Dm755 target/release/aether-install-cli /app/bin/aether-install-cli
+      - install -Dm644 packaging/aether-install.desktop /app/share/applications/com.aether.AetherInstall.desktop
+    sources:
+      - type: dir
+        path: ..

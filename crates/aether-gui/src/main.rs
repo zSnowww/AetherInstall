@@ -1,0 +1,855 @@
+use aether_core::{
+    InstalledApp, PackageInspection, PackageKind, Registry, VersionRelation, check_github_update,
+    extract_here, human_size, inspect_package, install_or_update, rollback_app, uninstall_app,
+};
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use libadwaita::prelude::*;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+const APP_ID: &str = "com.aether.AetherInstall";
+const EMBEDDED_CSS: &str = include_str!("../../../assets/style.css");
+
+fn load_styles() {
+    let Some(display) = gdk::Display::default() else {
+        return;
+    };
+
+    let base_provider = gtk4::CssProvider::new();
+    base_provider.load_from_string(EMBEDDED_CSS);
+    gtk4::style_context_add_provider_for_display(
+        &display,
+        &base_provider,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+
+    // Optional user override CSS (e.g. desktop theme styling)
+    if let Some(cfg) = dirs::config_dir() {
+        for rel in ["aether-install/style.css", "gokko-finder/finder.css"] {
+            let p = cfg.join(rel);
+            if p.is_file() {
+                let user_provider = gtk4::CssProvider::new();
+                user_provider.load_from_path(&p);
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &user_provider,
+                    gtk4::STYLE_PROVIDER_PRIORITY_USER,
+                );
+            }
+        }
+    }
+}
+
+fn clear_box(container: &gtk4::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}
+
+fn badge_label(text: &str, css_class: &str) -> gtk4::Label {
+    let lbl = gtk4::Label::new(Some(text));
+    lbl.add_css_class("aether-badge");
+    lbl.add_css_class(css_class);
+    lbl.set_halign(gtk4::Align::Start);
+    lbl
+}
+
+type RefreshCallback = Rc<RefCell<Option<Box<dyn Fn()>>>>;
+
+enum WorkerMsg {
+    Progress(f64, String),
+    DoneInstall(Box<Result<aether_core::InstallResult, String>>),
+    DoneExtract(Result<PathBuf, String>),
+}
+
+fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("AetherInstall")
+        .default_width(520)
+        .default_height(360)
+        .resizable(false)
+        .build();
+    win.add_css_class("aether-window");
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some("AetherInstall"))));
+    toolbar_view.add_top_bar(&header);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    body.set_margin_top(20);
+    body.set_margin_bottom(22);
+    body.set_margin_start(24);
+    body.set_margin_end(24);
+
+    // Top row: icon + title + subtitle + version badge
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
+    let icon = gtk4::Image::from_icon_name("package-x-generic");
+    icon.set_pixel_size(58);
+    top.append(&icon);
+
+    let title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    title_col.set_valign(gtk4::Align::Center);
+    title_col.set_hexpand(true);
+
+    let filename = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Paquete".to_string());
+
+    let title_lbl = gtk4::Label::new(Some(&filename));
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    title_lbl.add_css_class("title-2");
+
+    let subtitle_lbl = gtk4::Label::new(Some("Analizando paquete y comparando versiones…"));
+    subtitle_lbl.set_xalign(0.0);
+    subtitle_lbl.add_css_class("dim-meta");
+
+    let badge_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    title_col.append(&title_lbl);
+    title_col.append(&subtitle_lbl);
+    title_col.append(&badge_slot);
+    top.append(&title_col);
+    body.append(&top);
+
+    // Info card
+    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    card.add_css_class("aether-card");
+    let details_lbl = gtk4::Label::new(Some("Leyendo estructura del archivo en una sola pasada…"));
+    details_lbl.set_xalign(0.0);
+    details_lbl.set_wrap(true);
+    details_lbl.set_selectable(true);
+    card.append(&details_lbl);
+    body.append(&card);
+
+    // Progress bar + status
+    let progress = gtk4::ProgressBar::new();
+    progress.set_visible(false);
+    body.append(&progress);
+
+    let status_lbl = gtk4::Label::new(None);
+    status_lbl.set_xalign(0.0);
+    status_lbl.add_css_class("dim-meta");
+    status_lbl.set_visible(false);
+    body.append(&status_lbl);
+
+    // Spacer + Action bar
+    let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    body.append(&spacer);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    actions.set_halign(gtk4::Align::End);
+    body.append(&actions);
+
+    toolbar_view.set_content(Some(&body));
+    win.set_content(Some(&toolbar_view));
+    win.present();
+
+    // Background inspection thread
+    let (tx, rx) = mpsc::channel::<Result<PackageInspection, String>>();
+    let path_bg = archive_path.clone();
+    thread::spawn(move || {
+        let reg = Registry::open_default().ok();
+        let res = inspect_package(&path_bg, reg.as_ref()).map_err(|e| e.to_string());
+        let _ = tx.send(res);
+    });
+
+    let win_c = win.clone();
+    let icon_c = icon.clone();
+    let title_c = title_lbl.clone();
+    let sub_c = subtitle_lbl.clone();
+    let badge_c = badge_slot.clone();
+    let details_c = details_lbl.clone();
+    let progress_c = progress.clone();
+    let status_c = status_lbl.clone();
+    let actions_c = actions.clone();
+
+    glib::timeout_add_local(Duration::from_millis(40), move || match rx.try_recv() {
+        Ok(Ok(info)) => {
+            render_inspection(
+                &win_c,
+                &icon_c,
+                &title_c,
+                &sub_c,
+                &badge_c,
+                &details_c,
+                &progress_c,
+                &status_c,
+                &actions_c,
+                info,
+            );
+            glib::ControlFlow::Break
+        }
+        Ok(Err(err)) => {
+            icon_c.set_icon_name(Some("dialog-error"));
+            sub_c.set_text("No se pudo abrir el paquete");
+            details_c.set_text(&err);
+            clear_box(&actions_c);
+            let close_btn = gtk4::Button::with_label("Cerrar");
+            let w = win_c.clone();
+            close_btn.connect_clicked(move |_| w.close());
+            actions_c.append(&close_btn);
+            glib::ControlFlow::Break
+        }
+        Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_inspection(
+    win: &adw::ApplicationWindow,
+    icon: &gtk4::Image,
+    title_lbl: &gtk4::Label,
+    subtitle_lbl: &gtk4::Label,
+    badge_slot: &gtk4::Box,
+    details_lbl: &gtk4::Label,
+    progress: &gtk4::ProgressBar,
+    status_lbl: &gtk4::Label,
+    actions: &gtk4::Box,
+    info: PackageInspection,
+) {
+    title_lbl.set_text(&info.title);
+    clear_box(badge_slot);
+    clear_box(actions);
+
+    let size_txt = human_size(info.size_bytes);
+    let home = dirs::home_dir().unwrap_or_default();
+    let pretty_dest = info
+        .installed_dir
+        .strip_prefix(&home)
+        .map(|p| format!("~/{}", p.display()))
+        .unwrap_or_else(|_| info.installed_dir.display().to_string());
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut primary_label = "Instalar aplicación".to_string();
+
+    if info.kind.is_installable() {
+        icon.set_icon_name(Some("system-software-install"));
+        let old_v = info.old_version.as_deref();
+        let new_v = info.new_version.as_deref();
+
+        match (info.installed, info.relation) {
+            (true, VersionRelation::Update) => {
+                let ov = old_v.unwrap_or("?");
+                let nv = new_v.unwrap_or("?");
+                subtitle_lbl.set_text(&format!(
+                    "Actualización disponible · v{ov} → v{nv} · {size_txt}"
+                ));
+                badge_slot.append(&badge_label(
+                    &format!("Actualización v{nv}"),
+                    "badge-update",
+                ));
+                primary_label = format!("Actualizar a v{nv}");
+            }
+            (true, VersionRelation::Same) => {
+                let nv = new_v.or(old_v).unwrap_or("?");
+                subtitle_lbl.set_text(&format!("Ya tienes instalada la v{nv} · {size_txt}"));
+                badge_slot.append(&badge_label("Misma versión", "badge-same"));
+                primary_label = format!("Reinstalar v{nv}");
+            }
+            (true, VersionRelation::Downgrade) => {
+                let ov = old_v.unwrap_or("?");
+                let nv = new_v.unwrap_or("?");
+                subtitle_lbl.set_text(&format!("Versión anterior · v{ov} → v{nv} · {size_txt}"));
+                badge_slot.append(&badge_label(&format!("Downgrade v{nv}"), "badge-downgrade"));
+                primary_label = format!("Cambiar a v{nv}");
+            }
+            (true, _) => {
+                subtitle_lbl.set_text(&format!("Aplicación ya instalada · {size_txt}"));
+                badge_slot.append(&badge_label("Instalada", "badge-same"));
+                primary_label = "Actualizar / Reinstalar".to_string();
+            }
+            (false, _) => {
+                if let Some(nv) = new_v {
+                    subtitle_lbl.set_text(&format!("Aplicación portátil v{nv} · {size_txt}"));
+                    badge_slot.append(&badge_label(&format!("Nueva · v{nv}"), "badge-new"));
+                    primary_label = format!("Instalar v{nv}");
+                } else {
+                    subtitle_lbl.set_text(&format!("Aplicación portátil · {size_txt}"));
+                    badge_slot.append(&badge_label("Nueva app", "badge-new"));
+                }
+            }
+        }
+
+        if !info.exec_hint.is_empty() {
+            lines.push(format!("Ejecutable detectado: {}", info.exec_hint));
+        }
+        lines.push(format!("Destino: {pretty_dest}"));
+        if info.installed {
+            lines.push(
+                "Se guardará un snapshot automático para rollback y se conservará tu .desktop actual."
+                    .to_string(),
+            );
+        } else {
+            lines.push(
+                "Se registrará en SQLite con acceso directo XDG y comando en ~/.local/bin."
+                    .to_string(),
+            );
+        }
+    } else if info.kind == PackageKind::Source {
+        icon.set_icon_name(Some("folder-development"));
+        subtitle_lbl.set_text(&format!("Paquete de código fuente · {size_txt}"));
+        badge_slot.append(&badge_label("Código fuente", "badge-downgrade"));
+        lines.push(format!("Script/proyecto detectado: {}", info.exec_hint));
+        lines.push(
+            "No se encontró binario precompilado. Recomendado: extraer en esta carpeta."
+                .to_string(),
+        );
+    } else {
+        icon.set_icon_name(Some("package-x-generic"));
+        subtitle_lbl.set_text(&format!(
+            "Archivo {} · {} archivos · {size_txt}",
+            info.format.label(),
+            info.entry_count
+        ));
+        badge_slot.append(&badge_label("Archivo", "badge-same"));
+        lines.push(
+            "No contiene aplicación ejecutable. Puedes extraerlo de forma segura aquí.".to_string(),
+        );
+    }
+
+    if !info.security_warnings.is_empty() {
+        badge_slot.append(&badge_label(
+            &format!("{} alertas", info.security_warnings.len()),
+            "badge-warn",
+        ));
+        lines.push(format!("⚠ Seguridad: {}", info.security_warnings[0]));
+    }
+
+    details_lbl.set_text(&lines.join("\n"));
+
+    let info_rc = Rc::new(info);
+
+    // Uninstall button if already installed
+    if info_rc.installed {
+        let uninstall_btn = gtk4::Button::with_label("Desinstalar");
+        uninstall_btn.add_css_class("destructive-action");
+        let slug = info_rc.slug.clone();
+        let title = info_rc.title.clone();
+        let w = win.clone();
+        let sub = subtitle_lbl.clone();
+        let det = details_lbl.clone();
+        let act = actions.clone();
+        uninstall_btn.connect_clicked(move |_| {
+            match Registry::open_default().and_then(|r| uninstall_app(&slug, &r, false)) {
+                Ok(()) => {
+                    sub.set_text("Desinstalado correctamente");
+                    det.set_text(&format!(
+                        "{title} fue eliminado (snapshots conservados en AetherInstall)."
+                    ));
+                    clear_box(&act);
+                    let close_btn = gtk4::Button::with_label("Cerrar");
+                    let wc = w.clone();
+                    close_btn.connect_clicked(move |_| wc.close());
+                    act.append(&close_btn);
+                }
+                Err(e) => {
+                    det.set_text(&format!("Error al desinstalar: {e}"));
+                }
+            }
+        });
+        actions.append(&uninstall_btn);
+    }
+
+    // Extract button (for archives, not AppImage)
+    if info_rc.kind != PackageKind::AppImage {
+        let extract_label = if info_rc.kind.is_installable() {
+            "Solo extraer"
+        } else {
+            "Extraer aquí"
+        };
+        let extract_btn = gtk4::Button::with_label(extract_label);
+        if !info_rc.kind.is_installable() {
+            extract_btn.add_css_class("suggested-action");
+        }
+        let info_e = info_rc.clone();
+        let win_e = win.clone();
+        let prog_e = progress.clone();
+        let stat_e = status_lbl.clone();
+        let act_e = actions.clone();
+        let sub_e = subtitle_lbl.clone();
+        let det_e = details_lbl.clone();
+        extract_btn.connect_clicked(move |_| {
+            start_background_op(
+                &win_e,
+                &prog_e,
+                &stat_e,
+                &act_e,
+                &sub_e,
+                &det_e,
+                (*info_e).clone(),
+                false,
+            );
+        });
+        actions.append(&extract_btn);
+    }
+
+    // Primary Install/Update button
+    if info_rc.kind.is_installable() {
+        let install_btn = gtk4::Button::with_label(&primary_label);
+        install_btn.add_css_class("suggested-action");
+        let info_i = info_rc.clone();
+        let win_i = win.clone();
+        let prog_i = progress.clone();
+        let stat_i = status_lbl.clone();
+        let act_i = actions.clone();
+        let sub_i = subtitle_lbl.clone();
+        let det_i = details_lbl.clone();
+        install_btn.connect_clicked(move |_| {
+            start_background_op(
+                &win_i,
+                &prog_i,
+                &stat_i,
+                &act_i,
+                &sub_i,
+                &det_i,
+                (*info_i).clone(),
+                true,
+            );
+        });
+        actions.append(&install_btn);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_background_op(
+    win: &adw::ApplicationWindow,
+    progress: &gtk4::ProgressBar,
+    status_lbl: &gtk4::Label,
+    actions: &gtk4::Box,
+    subtitle_lbl: &gtk4::Label,
+    details_lbl: &gtk4::Label,
+    info: PackageInspection,
+    do_install: bool,
+) {
+    actions.set_sensitive(false);
+    progress.set_visible(true);
+    progress.set_fraction(0.1);
+    status_lbl.set_visible(true);
+    status_lbl.set_text(if do_install {
+        "Iniciando instalación…"
+    } else {
+        "Extrayendo archivos…"
+    });
+
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
+    thread::spawn(move || {
+        let tx_p = tx.clone();
+        if do_install {
+            let res = Registry::open_default()
+                .and_then(|reg| {
+                    install_or_update(&info, &reg, &mut |frac, msg| {
+                        let _ = tx_p.send(WorkerMsg::Progress(frac, msg.to_string()));
+                    })
+                })
+                .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerMsg::DoneInstall(Box::new(res)));
+        } else {
+            let res = extract_here(&info, &mut |frac, msg| {
+                let _ = tx_p.send(WorkerMsg::Progress(frac, msg.to_string()));
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(WorkerMsg::DoneExtract(res));
+        }
+    });
+
+    let win_c = win.clone();
+    let prog_c = progress.clone();
+    let stat_c = status_lbl.clone();
+    let act_c = actions.clone();
+    let sub_c = subtitle_lbl.clone();
+    let det_c = details_lbl.clone();
+
+    glib::timeout_add_local(Duration::from_millis(50), move || {
+        loop {
+            match rx.try_recv() {
+                Ok(WorkerMsg::Progress(frac, msg)) => {
+                    prog_c.set_fraction(frac.clamp(0.0, 1.0));
+                    stat_c.set_text(&msg);
+                }
+                Ok(WorkerMsg::DoneInstall(boxed)) => match *boxed {
+                    Ok(res) => {
+                        prog_c.set_fraction(1.0);
+                        stat_c.set_text("Instalación completada");
+                        sub_c.set_text(&format!(
+                            "{} v{} listo para usar",
+                            res.app.title, res.app.version
+                        ));
+                        let mut summary = format!(
+                            "Instalado en: {}\nEjecutable: {}",
+                            res.app.install_dir.display(),
+                            res.app.exec_path.display()
+                        );
+                        if let Some(snap) = res.snapshot_created {
+                            summary.push_str(&format!(
+                                "\nSnapshot de rollback #{} guardado (v{}).",
+                                snap.id, snap.version
+                            ));
+                        }
+                        det_c.set_text(&summary);
+
+                        act_c.set_sensitive(true);
+                        clear_box(&act_c);
+
+                        let close_btn = gtk4::Button::with_label("Cerrar");
+                        let wc = win_c.clone();
+                        close_btn.connect_clicked(move |_| wc.close());
+                        act_c.append(&close_btn);
+
+                        let launch_btn = gtk4::Button::with_label("Abrir aplicación");
+                        launch_btn.add_css_class("suggested-action");
+                        let exe = res.app.exec_path.clone();
+                        let wc2 = win_c.clone();
+                        launch_btn.connect_clicked(move |_| {
+                            let _ = Command::new(&exe).spawn();
+                            wc2.close();
+                        });
+                        act_c.append(&launch_btn);
+                        return glib::ControlFlow::Break;
+                    }
+                    Err(err) => {
+                        prog_c.set_visible(false);
+                        stat_c.set_text("Error durante la instalación");
+                        det_c.set_text(&err);
+                        act_c.set_sensitive(true);
+                        return glib::ControlFlow::Break;
+                    }
+                },
+                Ok(WorkerMsg::DoneExtract(Ok(dest))) => {
+                    prog_c.set_fraction(1.0);
+                    stat_c.set_text("Extracción completada");
+                    sub_c.set_text("Archivos extraídos correctamente");
+                    det_c.set_text(&format!("Carpeta: {}", dest.display()));
+                    act_c.set_sensitive(true);
+                    clear_box(&act_c);
+
+                    let close_btn = gtk4::Button::with_label("Cerrar");
+                    let wc = win_c.clone();
+                    close_btn.connect_clicked(move |_| wc.close());
+                    act_c.append(&close_btn);
+
+                    let open_btn = gtk4::Button::with_label("Abrir carpeta");
+                    open_btn.add_css_class("suggested-action");
+                    let d = dest.clone();
+                    let wc2 = win_c.clone();
+                    open_btn.connect_clicked(move |_| {
+                        let _ = Command::new("xdg-open").arg(&d).spawn();
+                        wc2.close();
+                    });
+                    act_c.append(&open_btn);
+                    return glib::ControlFlow::Break;
+                }
+                Ok(WorkerMsg::DoneExtract(Err(err))) => {
+                    prog_c.set_visible(false);
+                    stat_c.set_text("Error al extraer");
+                    det_c.set_text(&err);
+                    act_c.set_sensitive(true);
+                    return glib::ControlFlow::Break;
+                }
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+            }
+        }
+    });
+}
+
+fn open_manager_window(app: &adw::Application) {
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("AetherInstall")
+        .default_width(720)
+        .default_height(500)
+        .build();
+    win.add_css_class("aether-window");
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some("AetherInstall"))));
+
+    let open_pkg_btn = gtk4::Button::with_label("Instalar paquete…");
+    open_pkg_btn.add_css_class("suggested-action");
+    header.pack_start(&open_pkg_btn);
+
+    let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
+    refresh_btn.set_tooltip_text(Some("Recargar lista"));
+    header.pack_end(&refresh_btn);
+
+    toolbar_view.add_top_bar(&header);
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    list_box.set_margin_top(18);
+    list_box.set_margin_bottom(18);
+    list_box.set_margin_start(20);
+    list_box.set_margin_end(20);
+    scroll.set_child(Some(&list_box));
+
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&scroll));
+    toolbar_view.set_content(Some(&toast_overlay));
+    win.set_content(Some(&toolbar_view));
+
+    let refresh_fn: RefreshCallback = Rc::new(RefCell::new(None));
+    let refresh_fn_inner = refresh_fn.clone();
+    let list_c = list_box.clone();
+    let toast_c = toast_overlay.clone();
+
+    *refresh_fn.borrow_mut() = Some(Box::new(move || {
+        populate_manager_list(&list_c, &toast_c, &refresh_fn_inner);
+    }));
+
+    if let Some(f) = refresh_fn.borrow().as_ref() {
+        f();
+    }
+
+    let rf = refresh_fn.clone();
+    refresh_btn.connect_clicked(move |_| {
+        if let Some(f) = rf.borrow().as_ref() {
+            f();
+        }
+    });
+
+    let app_c = app.clone();
+    let win_c = win.clone();
+    open_pkg_btn.connect_clicked(move |_| {
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("Paquetes Linux (.tar.*, .zip, .AppImage)"));
+        for pat in [
+            "*.tar.gz",
+            "*.tgz",
+            "*.tar.xz",
+            "*.txz",
+            "*.tar.zst",
+            "*.tzst",
+            "*.tar.bz2",
+            "*.tbz2",
+            "*.tar",
+            "*.zip",
+            "*.AppImage",
+            "*.appimage",
+        ] {
+            filter.add_pattern(pat);
+        }
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk4::FileDialog::builder()
+            .title("Seleccionar paquete portable")
+            .filters(&filters)
+            .build();
+        let app_d = app_c.clone();
+        dialog.open(Some(&win_c), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res
+                && let Some(path) = file.path()
+            {
+                open_installer_window(&app_d, path);
+            }
+        });
+    });
+
+    win.present();
+}
+
+fn populate_manager_list(
+    list_box: &gtk4::Box,
+    toast_overlay: &adw::ToastOverlay,
+    refresh_fn: &RefreshCallback,
+) {
+    clear_box(list_box);
+
+    let apps: Vec<InstalledApp> = Registry::open_default()
+        .and_then(|r| r.list_apps())
+        .unwrap_or_default();
+
+    if apps.is_empty() {
+        let status = adw::StatusPage::builder()
+            .icon_name("system-software-install")
+            .title("Sin aplicaciones instaladas")
+            .description(
+                "Haz doble clic en cualquier .tar.gz, .tar.xz, .zip o .AppImage,\n\
+                 o pulsa «Instalar paquete…» para gestionar tus apps portables con rollback.",
+            )
+            .build();
+        status.set_vexpand(true);
+        list_box.append(&status);
+        return;
+    }
+
+    for app in apps {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        row.add_css_class("aether-app-row");
+
+        let icon = if Path::new(&app.icon_path).is_file() {
+            gtk4::Image::from_file(&app.icon_path)
+        } else {
+            gtk4::Image::from_icon_name(&app.icon_path)
+        };
+        icon.set_pixel_size(40);
+        row.append(&icon);
+
+        let info_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        info_col.set_hexpand(true);
+
+        let top_line = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let name_lbl = gtk4::Label::new(Some(&app.title));
+        name_lbl.add_css_class("heading");
+        name_lbl.set_xalign(0.0);
+        top_line.append(&name_lbl);
+        top_line.append(&badge_label(&format!("v{}", app.version), "badge-new"));
+        if app.rollback_count > 0 {
+            top_line.append(&badge_label(
+                &format!("{} rollback", app.rollback_count),
+                "badge-update",
+            ));
+        }
+        info_col.append(&top_line);
+
+        let path_lbl = gtk4::Label::new(Some(&app.install_dir.display().to_string()));
+        path_lbl.set_xalign(0.0);
+        path_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        path_lbl.add_css_class("mono-path");
+        info_col.append(&path_lbl);
+        row.append(&info_col);
+
+        let btns = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        btns.set_valign(gtk4::Align::Center);
+
+        let launch_btn = gtk4::Button::with_label("Abrir");
+        let exe = app.exec_path.clone();
+        launch_btn.connect_clicked(move |_| {
+            let _ = Command::new(&exe).spawn();
+        });
+        btns.append(&launch_btn);
+
+        if app.rollback_count > 0 {
+            let rb_btn = gtk4::Button::with_label("Rollback");
+            let slug = app.slug.clone();
+            let toast_rb = toast_overlay.clone();
+            let rf_rb = refresh_fn.clone();
+            rb_btn.connect_clicked(move |_| {
+                match Registry::open_default().and_then(|r| rollback_app(&slug, None, &r)) {
+                    Ok(restored) => {
+                        toast_rb.add_toast(adw::Toast::new(&format!(
+                            "{} restaurado a v{}",
+                            restored.title, restored.version
+                        )));
+                        if let Some(f) = rf_rb.borrow().as_ref() {
+                            f();
+                        }
+                    }
+                    Err(e) => {
+                        toast_rb.add_toast(adw::Toast::new(&format!("Error rollback: {e}")));
+                    }
+                }
+            });
+            btns.append(&rb_btn);
+        }
+
+        if app.github_repo.is_some() {
+            let upd_btn = gtk4::Button::from_icon_name("software-update-available-symbolic");
+            upd_btn.set_tooltip_text(Some("Buscar actualización en GitHub"));
+            let app_clone = app.clone();
+            let toast_u = toast_overlay.clone();
+            upd_btn.connect_clicked(move |_| {
+                let (tx, rx) = mpsc::channel();
+                let a = app_clone.clone();
+                thread::spawn(move || {
+                    let _ = tx.send(check_github_update(&a).map_err(|e| e.to_string()));
+                });
+                let tc = toast_u.clone();
+                glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
+                    Ok(Ok(res)) => {
+                        let msg = match res.relation {
+                            VersionRelation::Update => format!(
+                                "Nueva versión disponible para {}: v{}",
+                                res.slug, res.latest_version
+                            ),
+                            VersionRelation::Same => {
+                                format!(
+                                    "{} ya está en la última versión (v{})",
+                                    res.slug, res.latest_version
+                                )
+                            }
+                            _ => format!("{}: v{} en GitHub", res.slug, res.latest_version),
+                        };
+                        tc.add_toast(adw::Toast::new(&msg));
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(e)) => {
+                        tc.add_toast(adw::Toast::new(&format!("GitHub: {e}")));
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                });
+            });
+            btns.append(&upd_btn);
+        }
+
+        let rm_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
+        rm_btn.set_tooltip_text(Some("Desinstalar"));
+        rm_btn.add_css_class("destructive-action");
+        let slug_rm = app.slug.clone();
+        let title_rm = app.title.clone();
+        let toast_rm = toast_overlay.clone();
+        let rf_rm = refresh_fn.clone();
+        rm_btn.connect_clicked(move |_| {
+            match Registry::open_default().and_then(|r| uninstall_app(&slug_rm, &r, false)) {
+                Ok(()) => {
+                    toast_rm.add_toast(adw::Toast::new(&format!("{title_rm} desinstalado")));
+                    if let Some(f) = rf_rm.borrow().as_ref() {
+                        f();
+                    }
+                }
+                Err(e) => {
+                    toast_rm.add_toast(adw::Toast::new(&format!("Error: {e}")));
+                }
+            }
+        });
+        btns.append(&rm_btn);
+
+        row.append(&btns);
+        list_box.append(&row);
+    }
+}
+
+fn main() -> glib::ExitCode {
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+
+    app.connect_startup(|_| {
+        adw::StyleManager::default().set_color_scheme(adw::ColorScheme::ForceDark);
+        load_styles();
+    });
+
+    app.connect_activate(|app| {
+        open_manager_window(app);
+    });
+
+    app.connect_open(|app, files, _| {
+        for file in files {
+            if let Some(path) = file.path() {
+                open_installer_window(app, path);
+            }
+        }
+    });
+
+    app.run()
+}

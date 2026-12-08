@@ -1,0 +1,39 @@
+# Maintainer: zSnowww <https://github.com/zSnowww>
+pkgname=aether-install-git
+pkgver=0.1.0.r0
+pkgrel=1
+pkgdesc="Universal portable application installer and rollback manager for Linux (Rust + GTK4/Libadwaita)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/zSnowww/AetherInstall"
+license=('GPL-3.0-only')
+depends=('gtk4' 'libadwaita' 'sqlite' 'desktop-file-utils' 'xdg-utils')
+makedepends=('cargo' 'git')
+provides=('aether-install')
+conflicts=('aether-install')
+source=("git+https://github.com/zSnowww/AetherInstall.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$srcdir/AetherInstall"
+  printf "0.1.0.r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+build() {
+  cd "$srcdir/AetherInstall"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace || cargo build --release --workspace
+}
+
+check() {
+  cd "$srcdir/AetherInstall"
+  cargo test --workspace
+}
+
+package() {
+  cd "$srcdir/AetherInstall"
+  install -Dm755 "target/release/aether-install" "$pkgdir/usr/bin/aether-install"
+  install -Dm755 "target/release/aether-install-cli" "$pkgdir/usr/bin/aether-install-cli"
+  install -Dm644 "packaging/aether-install.desktop" "$pkgdir/usr/share/applications/aether-install.desktop"
+  install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

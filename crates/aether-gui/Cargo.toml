@@ -1,0 +1,18 @@
+[package]
+name = "aether-gui"
+description = "Native GTK4 + Libadwaita GUI for AetherInstall"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "aether-install"
+path = "src/main.rs"
+
+[dependencies]
+aether-core.workspace = true
+dirs.workspace = true
+gtk4.workspace = true
+libadwaita.workspace = true

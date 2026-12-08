@@ -1,0 +1,78 @@
+/* AetherInstall — Native GTK4 / Libadwaita clean desktop styling */
+
+window.aether-window,
+window.aether-window.background,
+window.aether-window > contents,
+window.aether-window toolbarview {
+  background-color: #1e1e22;
+  color: #f5f5f7;
+}
+
+window.aether-window headerbar {
+  min-height: 42px;
+  padding: 2px 10px;
+  background-color: #26262a;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: none;
+}
+
+window.aether-window .aether-card {
+  background-color: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+window.aether-window .aether-badge {
+  border-radius: 9999px;
+  padding: 2px 10px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+window.aether-window .badge-update {
+  background-color: rgba(10, 132, 255, 0.22);
+  color: #5ac8fa;
+}
+
+window.aether-window .badge-new {
+  background-color: rgba(48, 209, 88, 0.20);
+  color: #30d158;
+}
+
+window.aether-window .badge-same {
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #d1d1d6;
+}
+
+window.aether-window .badge-downgrade {
+  background-color: rgba(255, 159, 10, 0.22);
+  color: #ffd60a;
+}
+
+window.aether-window .badge-warn {
+  background-color: rgba(255, 69, 58, 0.22);
+  color: #ff6961;
+}
+
+window.aether-window .aether-app-row {
+  background-color: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+window.aether-window .aether-app-row:hover {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+window.aether-window .dim-meta {
+  color: rgba(245, 245, 247, 0.68);
+  font-size: 12.5px;
+}
+
+window.aether-window .mono-path {
+  font-family: monospace;
+  font-size: 11.5px;
+  color: rgba(245, 245, 247, 0.60);
+}

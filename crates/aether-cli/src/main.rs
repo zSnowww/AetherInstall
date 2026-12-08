@@ -1,0 +1,290 @@
+use aether_core::{
+    PackageKind, Registry, VersionRelation, check_github_update, extract_here, human_size,
+    inspect_package, install_or_update, rollback_app, uninstall_app, xdg,
+};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(
+    name = "aether-install-cli",
+    version,
+    about = "Universal portable application installer & rollback manager for Linux"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Inspect a .tar.*, .zip, or .AppImage package without modifying disk
+    Inspect {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install or atomically update a portable application (creates rollback snapshot)
+    Install {
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely extract an archive into a sibling directory (with path-traversal protection)
+    Extract { path: PathBuf },
+    /// List installed applications registered in SQLite
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Roll back an application to a previous version snapshot
+    Rollback {
+        slug: String,
+        #[arg(long)]
+        snapshot_id: Option<i64>,
+    },
+    /// Show rollback snapshots for an application
+    Snapshots { slug: String },
+    /// Show installation/update/rollback history
+    History {
+        slug: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Uninstall an application cleanly
+    Uninstall {
+        slug: String,
+        #[arg(long)]
+        purge_snapshots: bool,
+    },
+    /// Link a registered app to a GitHub repository (owner/repo) for update checks
+    SetRepo { slug: String, repo: String },
+    /// Check GitHub Releases for newer versions
+    CheckUpdates { slug: Option<String> },
+    /// Register AetherInstall as default XDG MIME handler (opt-in)
+    RegisterMime {
+        /// Also register .tar.* archive MIME types in addition to AppImage
+        #[arg(long)]
+        include_archives: bool,
+    },
+}
+
+fn run() -> aether_core::Result<()> {
+    let cli = Cli::parse();
+    let registry = Registry::open_default()?;
+
+    match cli.command {
+        Commands::Inspect { path, json } => {
+            let info = inspect_package(&path, Some(&registry))?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else {
+                println!("Paquete:     {} ({})", info.filename, info.format.label());
+                println!("Nombre:      {} [{}]", info.title, info.slug);
+                println!("Tipo:        {:?}", info.kind);
+                println!(
+                    "Tamaño:      {} ({} entradas)",
+                    human_size(info.size_bytes),
+                    info.entry_count
+                );
+                if !info.exec_hint.is_empty() {
+                    println!("Ejecutable:  {}", info.exec_hint);
+                }
+                println!("Destino:     {}", info.installed_dir.display());
+                println!(
+                    "Estado:      {:?} (instalada: {:?} -> paquete: {:?})",
+                    info.relation, info.old_version, info.new_version
+                );
+                if !info.security_warnings.is_empty() {
+                    println!("Advertencias de seguridad:");
+                    for w in &info.security_warnings {
+                        println!("  ! {w}");
+                    }
+                }
+            }
+        }
+        Commands::Install { path, json } => {
+            let info = inspect_package(&path, Some(&registry))?;
+            if !info.kind.is_installable() {
+                eprintln!(
+                    "Aviso: '{}' parece {:?} (no se detectó ejecutable). Usa `extract` para descomprimirlo.",
+                    info.filename, info.kind
+                );
+                return Err(aether_core::AetherError::NoExecutableFound);
+            }
+            let res = install_or_update(&info, &registry, &mut |pct, msg| {
+                if !json {
+                    eprintln!("[{:3.0}%] {msg}", pct * 100.0);
+                }
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!(
+                    "✓ {} v{} instalado en {}",
+                    res.app.title,
+                    res.app.version,
+                    res.app.install_dir.display()
+                );
+                if let Some(snap) = res.snapshot_created {
+                    println!(
+                        "  Snapshot rollback #{} guardado (v{})",
+                        snap.id, snap.version
+                    );
+                }
+                println!("  Ejecutable: {}", res.app.exec_path.display());
+                println!("  Acceso .desktop: {}", res.app.desktop_path.display());
+            }
+        }
+        Commands::Extract { path } => {
+            let info = inspect_package(&path, Some(&registry))?;
+            if info.kind == PackageKind::AppImage {
+                return Err(aether_core::AetherError::UnsupportedFormat(
+                    "Los AppImage se instalan con `install`, no requieren extracción".into(),
+                ));
+            }
+            let out = extract_here(&info, &mut |pct, msg| {
+                eprintln!("[{:3.0}%] {msg}", pct * 100.0);
+            })?;
+            println!("✓ Extraído en {}", out.display());
+        }
+        Commands::List { json } => {
+            let apps = registry.list_apps()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&apps)?);
+            } else if apps.is_empty() {
+                println!("No hay aplicaciones registradas en AetherInstall.");
+            } else {
+                for a in apps {
+                    let repo = a.github_repo.as_deref().unwrap_or("-");
+                    println!(
+                        "{:<24} v{:<12} snapshots:{:<2} repo:{:<24} {}",
+                        a.slug,
+                        a.version,
+                        a.rollback_count,
+                        repo,
+                        a.install_dir.display()
+                    );
+                }
+            }
+        }
+        Commands::Snapshots { slug } => {
+            let snaps = registry.list_snapshots(&slug)?;
+            if snaps.is_empty() {
+                println!("No hay snapshots de rollback para '{slug}'.");
+            } else {
+                for s in snaps {
+                    println!(
+                        "#{}  v{:<12} {}  {}",
+                        s.id,
+                        s.version,
+                        s.created_at,
+                        s.snapshot_dir.display()
+                    );
+                }
+            }
+        }
+        Commands::Rollback { slug, snapshot_id } => {
+            let restored = rollback_app(&slug, snapshot_id, &registry)?;
+            println!(
+                "✓ Rollback completado: {} restaurado a v{}",
+                restored.title, restored.version
+            );
+        }
+        Commands::History { slug, limit } => {
+            let entries = registry.list_history(slug.as_deref(), limit)?;
+            if entries.is_empty() {
+                println!("Sin historial todavía.");
+            } else {
+                for e in entries {
+                    println!(
+                        "{}  {:<10} {:<20} {:?} -> {:?}",
+                        e.timestamp, e.action, e.slug, e.from_version, e.to_version
+                    );
+                }
+            }
+        }
+        Commands::Uninstall {
+            slug,
+            purge_snapshots,
+        } => {
+            uninstall_app(&slug, &registry, purge_snapshots)?;
+            println!("✓ '{}' desinstalado correctamente.", slug);
+        }
+        Commands::SetRepo { slug, repo } => {
+            if registry.set_github_repo(&slug, Some(&repo))? {
+                println!("✓ '{}' vinculado a github.com/{}", slug, repo);
+            } else {
+                return Err(aether_core::AetherError::AppNotRegistered(slug));
+            }
+        }
+        Commands::CheckUpdates { slug } => {
+            let apps = if let Some(s) = slug {
+                vec![
+                    registry
+                        .get_app(&s)?
+                        .ok_or_else(|| aether_core::AetherError::AppNotRegistered(s))?,
+                ]
+            } else {
+                registry
+                    .list_apps()?
+                    .into_iter()
+                    .filter(|a| a.github_repo.is_some())
+                    .collect()
+            };
+            if apps.is_empty() {
+                println!(
+                    "No hay apps con repositorio GitHub vinculado. Usa `set-repo <slug> <owner/repo>`."
+                );
+                return Ok(());
+            }
+            for app in apps {
+                match check_github_update(&app) {
+                    Ok(res) => {
+                        let tag = match res.relation {
+                            VersionRelation::Update => "ACTUALIZACIÓN DISPONIBLE",
+                            VersionRelation::Same => "Al día",
+                            VersionRelation::Downgrade => "Versión local más reciente",
+                            _ => "Estado desconocido",
+                        };
+                        println!(
+                            "{} ({}): v{} -> v{} [{}]",
+                            res.slug, res.github_repo, res.current_version, res.latest_version, tag
+                        );
+                        if res.relation == VersionRelation::Update {
+                            println!("  Release: {}", res.release_url);
+                            if let Some(url) = res.asset_url {
+                                println!("  Asset:   {url}");
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("Error revisando {}: {e}", app.slug),
+                }
+            }
+        }
+        Commands::RegisterMime { include_archives } => {
+            let registered =
+                xdg::register_mime_handlers("aether-install.desktop", include_archives)?;
+            println!(
+                "✓ MIME registrados para aether-install.desktop ({}):",
+                registered.len()
+            );
+            for m in registered {
+                println!("  - {m}");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
