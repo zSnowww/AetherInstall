@@ -1,6 +1,10 @@
-# AetherInstall
+<p align="center">
+  <img src="assets/logo.svg" alt="AetherInstall Logo" width="120" height="120" />
+</p>
 
-**Universal portable application installer & rollback manager for Linux.**
+<h1 align="center">AetherInstall</h1>
+
+<p align="center"><strong>Universal portable application installer, batch importer & rollback manager for Linux.</strong></p>
 
 Double-click any `.tar.gz`, `.tar.xz`, `.tar.zst`, `.tar.bz2`, `.tar`, `.zip`, or `.AppImage` package and get a native GTK4/Libadwaita dialog that inspects the contents in a single pass, compares versions against what you already have installed, creates an automatic rollback snapshot, and integrates cleanly with your desktop (`.desktop` entry + `~/.local/bin` symlink + SQLite registry).
 
@@ -16,6 +20,7 @@ Portable Linux archives aren't standardized installers — a `.tar.gz` might hol
 - **Atomic swap + automatic Rollback**: moves previous versions into timestamped snapshots (`~/.local/share/aether-install/snapshots/`) and keeps the last 3 versions for one-click rollback. Preserves customized `.desktop` entries (icons, flags) on update.
 - **SQLite registry & audit history**: tracks installed apps, snapshots, linked GitHub repos, and full action history in `~/.local/share/aether-install/registry.db`.
 - **GitHub Releases update checker**: link any app to `owner/repo` and check for newer Linux releases.
+- **Batch import & export**: install multiple archives/folders at once or import a portable `aether-bundle.json` / `.txt` manifest mixing local files, HTTPS URLs, and `github:owner/repo` entries.
 - **Native GTK4 + Libadwaita GUI + Scriptable CLI**: instant startup, low memory footprint, Wayland-native, zero WebView overhead.
 
 ## Workspace Architecture
@@ -60,7 +65,9 @@ cargo build --release
 install -Dm755 target/release/aether-install ~/.local/bin/aether-install
 install -Dm755 target/release/aether-install-cli ~/.local/bin/aether-install-cli
 install -Dm644 packaging/aether-install.desktop ~/.local/share/applications/aether-install.desktop
+install -Dm644 assets/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg ~/.local/share/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg
 update-desktop-database ~/.local/share/applications
+gtk-update-icon-cache -f ~/.local/share/icons/hicolor 2>/dev/null || true
 ```
 
 ### Opt-in MIME Registration
@@ -106,8 +113,29 @@ aether-install-cli rollback my-app
 aether-install-cli set-repo my-app owner/repo
 aether-install-cli check-updates
 
+# Batch install multiple archives or an entire directory
+aether-install-cli batch-install ~/Downloads/App1.tar.gz ~/Downloads/App2.AppImage
+aether-install-cli batch-install ~/Downloads/portable-apps/
+
+# Import / export a declarative bundle manifest (.json or .txt)
+aether-install-cli export aether-bundle.json
+aether-install-cli import aether-bundle.json
+
 # Uninstall cleanly
 aether-install-cli uninstall my-app
+```
+
+#### Example `aether-bundle.json`
+
+```json
+{
+  "schema_version": 1,
+  "packages": [
+    { "name": "Antigravity IDE", "path": "~/Downloads/Antigravity-IDE.tar.gz" },
+    { "name": "Ripgrep", "github": "BurntSushi/ripgrep" },
+    { "name": "Custom Tool", "url": "https://example.com/tool-linux-x86_64.tar.gz" }
+  ]
+}
 ```
 
 ## License

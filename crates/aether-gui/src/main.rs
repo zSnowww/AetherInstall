@@ -1,6 +1,8 @@
 use aether_core::{
-    InstalledApp, PackageInspection, PackageKind, Registry, VersionRelation, check_github_update,
-    extract_here, human_size, inspect_package, install_or_update, rollback_app, uninstall_app,
+    BatchOutcomeKind, BatchProgress, BatchSummary, BundleManifest, InstalledApp, PackageInspection,
+    PackageKind, Registry, VersionRelation, bundle_from_paths, check_github_update, export_bundle,
+    extract_here, human_size, inspect_package, install_or_update, load_bundle, rollback_app,
+    run_batch_install, uninstall_app,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -566,6 +568,225 @@ fn start_background_op(
     });
 }
 
+enum BatchMsg {
+    Progress(BatchProgress),
+    Done(BatchSummary),
+}
+
+fn open_batch_window(
+    app: &adw::Application,
+    manifest: BundleManifest,
+    base_dir: Option<PathBuf>,
+    source_label: String,
+    on_complete: Option<RefreshCallback>,
+) {
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("AetherInstall — Instalación en lote")
+        .default_width(580)
+        .default_height(430)
+        .build();
+    win.add_css_class("aether-window");
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some("Importar lote"))));
+    toolbar_view.add_top_bar(&header);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    body.set_margin_top(18);
+    body.set_margin_bottom(20);
+    body.set_margin_start(22);
+    body.set_margin_end(22);
+
+    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+    let icon = gtk4::Image::from_icon_name("com.aether.AetherInstall");
+    icon.set_pixel_size(48);
+    top.append(&icon);
+
+    let hdr_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+    let title_lbl = gtk4::Label::new(Some(&format!(
+        "Lote de {} paquete(s)",
+        manifest.packages.len()
+    )));
+    title_lbl.add_css_class("title-2");
+    title_lbl.set_xalign(0.0);
+    let sub_lbl = gtk4::Label::new(Some(&source_label));
+    sub_lbl.add_css_class("dim-meta");
+    sub_lbl.set_xalign(0.0);
+    hdr_col.append(&title_lbl);
+    hdr_col.append(&sub_lbl);
+    top.append(&hdr_col);
+    body.append(&top);
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    let items_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    for spec in &manifest.packages {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("aether-app-row");
+        let lbl = gtk4::Label::new(Some(&spec.display_label()));
+        lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        let src_tag = if spec.github.is_some() {
+            "GitHub"
+        } else if spec.url.is_some() {
+            "URL"
+        } else {
+            "Local"
+        };
+        row.append(&lbl);
+        row.append(&badge_label(src_tag, "badge-same"));
+        items_box.append(&row);
+    }
+    scroll.set_child(Some(&items_box));
+    body.append(&scroll);
+
+    let progress = gtk4::ProgressBar::new();
+    progress.set_visible(false);
+    body.append(&progress);
+
+    let status_lbl = gtk4::Label::new(None);
+    status_lbl.set_xalign(0.0);
+    status_lbl.add_css_class("dim-meta");
+    status_lbl.set_visible(false);
+    body.append(&status_lbl);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    actions.set_halign(gtk4::Align::End);
+
+    let force_check = gtk4::CheckButton::with_label("Reinstalar misma versión");
+    force_check.set_hexpand(true);
+    actions.append(&force_check);
+
+    let cancel_btn = gtk4::Button::with_label("Cancelar");
+    let wc = win.clone();
+    cancel_btn.connect_clicked(move |_| wc.close());
+    actions.append(&cancel_btn);
+
+    let start_btn = gtk4::Button::with_label("Instalar lote");
+    start_btn.add_css_class("suggested-action");
+    start_btn.set_sensitive(!manifest.packages.is_empty());
+    actions.append(&start_btn);
+    body.append(&actions);
+
+    toolbar_view.set_content(Some(&body));
+    win.set_content(Some(&toolbar_view));
+
+    let win_s = win.clone();
+    let items_s = items_box.clone();
+    let prog_s = progress.clone();
+    let stat_s = status_lbl.clone();
+    let act_s = actions.clone();
+    let sub_s = sub_lbl.clone();
+    let force_s = force_check.clone();
+
+    start_btn.connect_clicked(move |_| {
+        let force = force_s.is_active();
+        act_s.set_sensitive(false);
+        prog_s.set_visible(true);
+        prog_s.set_fraction(0.02);
+        stat_s.set_visible(true);
+        stat_s.set_text("Iniciando instalación en lote…");
+
+        let (tx, rx) = mpsc::channel::<BatchMsg>();
+        let m_bg = manifest.clone();
+        let bd_bg = base_dir.clone();
+        thread::spawn(move || {
+            let tx_p = tx.clone();
+            let summary = match Registry::open_default() {
+                Ok(reg) => run_batch_install(&m_bg, bd_bg.as_deref(), &reg, force, &mut |p| {
+                    let _ = tx_p.send(BatchMsg::Progress(p.clone()));
+                }),
+                Err(e) => BatchSummary {
+                    total: m_bg.packages.len(),
+                    installed: 0,
+                    updated: 0,
+                    skipped: 0,
+                    failed: m_bg.packages.len(),
+                    items: vec![aether_core::BatchItemResult {
+                        label: "Registro SQLite".to_string(),
+                        slug: None,
+                        version: None,
+                        outcome: BatchOutcomeKind::Failed,
+                        message: e.to_string(),
+                    }],
+                },
+            };
+            let _ = tx.send(BatchMsg::Done(summary));
+        });
+
+        let w_c = win_s.clone();
+        let ib_c = items_s.clone();
+        let pr_c = prog_s.clone();
+        let st_c = stat_s.clone();
+        let ac_c = act_s.clone();
+        let sb_c = sub_s.clone();
+        let cb_c = on_complete.clone();
+
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            loop {
+                match rx.try_recv() {
+                    Ok(BatchMsg::Progress(p)) => {
+                        pr_c.set_fraction(p.fraction.clamp(0.0, 1.0));
+                        st_c.set_text(&p.message);
+                    }
+                    Ok(BatchMsg::Done(summary)) => {
+                        pr_c.set_fraction(1.0);
+                        sb_c.set_text(&format!(
+                            "{} instaladas · {} actualizadas · {} omitidas · {} errores",
+                            summary.installed, summary.updated, summary.skipped, summary.failed
+                        ));
+                        st_c.set_text("Lote completado");
+                        clear_box(&ib_c);
+                        for item in &summary.items {
+                            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                            row.add_css_class("aether-app-row");
+                            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                            col.set_hexpand(true);
+                            let l1 = gtk4::Label::new(Some(&item.label));
+                            l1.set_xalign(0.0);
+                            l1.add_css_class("heading");
+                            let l2 = gtk4::Label::new(Some(&item.message));
+                            l2.set_xalign(0.0);
+                            l2.add_css_class("dim-meta");
+                            l2.set_wrap(true);
+                            col.append(&l1);
+                            col.append(&l2);
+                            row.append(&col);
+                            let (btxt, bcls) = match item.outcome {
+                                BatchOutcomeKind::Installed => ("Instalada", "badge-new"),
+                                BatchOutcomeKind::Updated => ("Actualizada", "badge-update"),
+                                BatchOutcomeKind::SkippedSame => ("Omitida", "badge-same"),
+                                BatchOutcomeKind::Failed => ("Error", "badge-warn"),
+                            };
+                            row.append(&badge_label(btxt, bcls));
+                            ib_c.append(&row);
+                        }
+                        ac_c.set_sensitive(true);
+                        clear_box(&ac_c);
+                        let close_btn = gtk4::Button::with_label("Cerrar");
+                        close_btn.add_css_class("suggested-action");
+                        let wc = w_c.clone();
+                        close_btn.connect_clicked(move |_| wc.close());
+                        ac_c.append(&close_btn);
+                        if let Some(rf) = cb_c.as_ref()
+                            && let Some(f) = rf.borrow().as_ref()
+                        {
+                            f();
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+                }
+            }
+        });
+    });
+
+    win.present();
+}
+
 fn open_manager_window(app: &adw::Application) {
     let win = adw::ApplicationWindow::builder()
         .application(app)
@@ -579,13 +800,24 @@ fn open_manager_window(app: &adw::Application) {
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&gtk4::Label::new(Some("AetherInstall"))));
 
-    let open_pkg_btn = gtk4::Button::with_label("Instalar paquete…");
+    let open_pkg_btn = gtk4::Button::with_label("Instalar…");
     open_pkg_btn.add_css_class("suggested-action");
+    open_pkg_btn.set_tooltip_text(Some(
+        "Selecciona uno o varios paquetes (.tar.*, .zip, .AppImage)",
+    ));
     header.pack_start(&open_pkg_btn);
+
+    let import_btn = gtk4::Button::with_label("Importar lote…");
+    import_btn.set_tooltip_text(Some("Importar manifiesto .json o lista .txt de paquetes"));
+    header.pack_start(&import_btn);
 
     let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.set_tooltip_text(Some("Recargar lista"));
     header.pack_end(&refresh_btn);
+
+    let export_btn = gtk4::Button::from_icon_name("document-save-symbolic");
+    export_btn.set_tooltip_text(Some("Exportar lista de apps a bundle JSON"));
+    header.pack_end(&export_btn);
 
     toolbar_view.add_top_bar(&header);
 
@@ -626,6 +858,7 @@ fn open_manager_window(app: &adw::Application) {
 
     let app_c = app.clone();
     let win_c = win.clone();
+    let rf_open = refresh_fn.clone();
     open_pkg_btn.connect_clicked(move |_| {
         let filter = gtk4::FileFilter::new();
         filter.set_name(Some("Paquetes Linux (.tar.*, .zip, .AppImage)"));
@@ -649,15 +882,105 @@ fn open_manager_window(app: &adw::Application) {
         filters.append(&filter);
 
         let dialog = gtk4::FileDialog::builder()
-            .title("Seleccionar paquete portable")
+            .title("Seleccionar uno o varios paquetes portables")
             .filters(&filters)
             .build();
         let app_d = app_c.clone();
-        dialog.open(Some(&win_c), gio::Cancellable::NONE, move |res| {
+        let rf_d = rf_open.clone();
+        dialog.open_multiple(Some(&win_c), gio::Cancellable::NONE, move |res| {
+            if let Ok(list) = res {
+                let mut paths = Vec::new();
+                for i in 0..list.n_items() {
+                    if let Some(obj) = list.item(i)
+                        && let Ok(file) = obj.downcast::<gio::File>()
+                        && let Some(p) = file.path()
+                    {
+                        paths.push(p);
+                    }
+                }
+                if paths.len() == 1 {
+                    open_installer_window(&app_d, paths.remove(0));
+                } else if paths.len() > 1
+                    && let Ok(manifest) = bundle_from_paths(&paths)
+                {
+                    open_batch_window(
+                        &app_d,
+                        manifest,
+                        None,
+                        format!("{} archivos seleccionados", paths.len()),
+                        Some(rf_d.clone()),
+                    );
+                }
+            }
+        });
+    });
+
+    let app_imp = app.clone();
+    let win_imp = win.clone();
+    let toast_imp = toast_overlay.clone();
+    let rf_imp = refresh_fn.clone();
+    import_btn.connect_clicked(move |_| {
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("Lote AetherInstall (.json, .txt)"));
+        filter.add_pattern("*.json");
+        filter.add_pattern("*.txt");
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
+
+        let dialog = gtk4::FileDialog::builder()
+            .title("Importar manifiesto de paquetes en lote")
+            .filters(&filters)
+            .build();
+        let app_d = app_imp.clone();
+        let toast_d = toast_imp.clone();
+        let rf_d = rf_imp.clone();
+        dialog.open(Some(&win_imp), gio::Cancellable::NONE, move |res| {
             if let Ok(file) = res
                 && let Some(path) = file.path()
             {
-                open_installer_window(&app_d, path);
+                match load_bundle(&path) {
+                    Ok(manifest) => {
+                        let base_dir = path.parent().map(Path::to_path_buf);
+                        let label = path
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        open_batch_window(&app_d, manifest, base_dir, label, Some(rf_d.clone()));
+                    }
+                    Err(e) => {
+                        toast_d.add_toast(adw::Toast::new(&format!(
+                            "No se pudo leer el manifiesto: {e}"
+                        )));
+                    }
+                }
+            }
+        });
+    });
+
+    let win_exp = win.clone();
+    let toast_exp = toast_overlay.clone();
+    export_btn.connect_clicked(move |_| {
+        let dialog = gtk4::FileDialog::builder()
+            .title("Exportar lista de apps instaladas")
+            .initial_name("aether-bundle.json")
+            .build();
+        let toast_d = toast_exp.clone();
+        dialog.save(Some(&win_exp), gio::Cancellable::NONE, move |res| {
+            if let Ok(file) = res
+                && let Some(path) = file.path()
+            {
+                match Registry::open_default().and_then(|r| export_bundle(&r, &path)) {
+                    Ok(m) => {
+                        toast_d.add_toast(adw::Toast::new(&format!(
+                            "Exportadas {} apps a {}",
+                            m.packages.len(),
+                            path.display()
+                        )));
+                    }
+                    Err(e) => {
+                        toast_d.add_toast(adw::Toast::new(&format!("Error al exportar: {e}")));
+                    }
+                }
             }
         });
     });
@@ -678,11 +1001,11 @@ fn populate_manager_list(
 
     if apps.is_empty() {
         let status = adw::StatusPage::builder()
-            .icon_name("system-software-install")
+            .icon_name("com.aether.AetherInstall")
             .title("Sin aplicaciones instaladas")
             .description(
                 "Haz doble clic en cualquier .tar.gz, .tar.xz, .zip o .AppImage,\n\
-                 o pulsa «Instalar paquete…» para gestionar tus apps portables con rollback.",
+                 pulsa «Instalar…» para elegir varios paquetes, o «Importar lote…» para cargar un manifiesto.",
             )
             .build();
         status.set_vexpand(true);
@@ -844,10 +1167,34 @@ fn main() -> glib::ExitCode {
     });
 
     app.connect_open(|app, files, _| {
-        for file in files {
-            if let Some(path) = file.path() {
-                open_installer_window(app, path);
+        let paths: Vec<PathBuf> = files.iter().filter_map(|f| f.path()).collect();
+        if paths.len() == 1 {
+            let p = &paths[0];
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("json"))
+                .unwrap_or(false)
+                && let Ok(manifest) = load_bundle(p)
+            {
+                let base_dir = p.parent().map(Path::to_path_buf);
+                let label = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.display().to_string());
+                open_batch_window(app, manifest, base_dir, label, None);
+                return;
             }
+            open_installer_window(app, p.clone());
+        } else if paths.len() > 1
+            && let Ok(manifest) = bundle_from_paths(&paths)
+        {
+            open_batch_window(
+                app,
+                manifest,
+                None,
+                format!("{} paquetes seleccionados", paths.len()),
+                None,
+            );
         }
     });
 

@@ -35,5 +35,6 @@ package() {
   install -Dm755 "target/release/aether-install" "$pkgdir/usr/bin/aether-install"
   install -Dm755 "target/release/aether-install-cli" "$pkgdir/usr/bin/aether-install-cli"
   install -Dm644 "packaging/aether-install.desktop" "$pkgdir/usr/share/applications/aether-install.desktop"
+  install -Dm644 "assets/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg"
   install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

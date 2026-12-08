@@ -24,6 +24,7 @@ modules:
       - install -Dm755 target/release/aether-install /app/bin/aether-install
       - install -Dm755 target/release/aether-install-cli /app/bin/aether-install-cli
       - install -Dm644 packaging/aether-install.desktop /app/share/applications/com.aether.AetherInstall.desktop
+      - install -Dm644 assets/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg /app/share/icons/hicolor/scalable/apps/com.aether.AetherInstall.svg
     sources:
       - type: dir
         path: ..

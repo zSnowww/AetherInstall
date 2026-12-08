@@ -1,6 +1,7 @@
 use aether_core::{
-    PackageKind, Registry, VersionRelation, check_github_update, extract_here, human_size,
-    inspect_package, install_or_update, rollback_app, uninstall_app, xdg,
+    BatchOutcomeKind, PackageKind, Registry, VersionRelation, bundle_from_paths,
+    check_github_update, export_bundle, extract_here, human_size, inspect_package,
+    install_or_update, load_bundle, rollback_app, run_batch_install, uninstall_app, xdg,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -31,6 +32,27 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Install multiple packages or all packages inside directories in batch
+    BatchInstall {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Reinstall even if the same version is already installed
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import and batch-install packages from a .json bundle or .txt list (paths, URLs, github:owner/repo)
+    Import {
+        manifest: PathBuf,
+        /// Reinstall even if the same version is already installed
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export currently registered apps to a portable JSON bundle manifest
+    Export { output: PathBuf },
     /// Safely extract an archive into a sibling directory (with path-traversal protection)
     Extract { path: PathBuf },
     /// List installed applications registered in SQLite
@@ -136,6 +158,37 @@ fn run() -> aether_core::Result<()> {
                 println!("  Ejecutable: {}", res.app.exec_path.display());
                 println!("  Acceso .desktop: {}", res.app.desktop_path.display());
             }
+        }
+        Commands::BatchInstall { paths, force, json } => {
+            let manifest = bundle_from_paths(&paths)?;
+            let summary = run_batch_install(&manifest, None, &registry, force, &mut |p| {
+                if !json {
+                    eprintln!("[{:3.0}%] {}", p.fraction * 100.0, p.message);
+                }
+            });
+            print_batch_summary(&summary, json)?;
+        }
+        Commands::Import {
+            manifest: manifest_path,
+            force,
+            json,
+        } => {
+            let manifest = load_bundle(&manifest_path)?;
+            let base_dir = manifest_path.parent();
+            let summary = run_batch_install(&manifest, base_dir, &registry, force, &mut |p| {
+                if !json {
+                    eprintln!("[{:3.0}%] {}", p.fraction * 100.0, p.message);
+                }
+            });
+            print_batch_summary(&summary, json)?;
+        }
+        Commands::Export { output } => {
+            let manifest = export_bundle(&registry, &output)?;
+            println!(
+                "✓ Exportadas {} aplicaciones a {}",
+                manifest.packages.len(),
+                output.display()
+            );
         }
         Commands::Extract { path } => {
             let info = inspect_package(&path, Some(&registry))?;
@@ -276,6 +329,26 @@ fn run() -> aether_core::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn print_batch_summary(summary: &aether_core::BatchSummary, json: bool) -> aether_core::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(summary)?);
+    } else {
+        println!(
+            "\nResumen del lote ({} paquetes): {} instaladas · {} actualizadas · {} omitidas · {} errores",
+            summary.total, summary.installed, summary.updated, summary.skipped, summary.failed
+        );
+        for item in &summary.items {
+            let icon = match item.outcome {
+                BatchOutcomeKind::Installed | BatchOutcomeKind::Updated => "✓",
+                BatchOutcomeKind::SkippedSame => "•",
+                BatchOutcomeKind::Failed => "✗",
+            };
+            println!("  {icon} {} — {}", item.label, item.message);
+        }
+    }
     Ok(())
 }
 

@@ -56,6 +56,60 @@ fn score_linux_asset(name: &str) -> i32 {
     score
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedReleaseAsset {
+    pub version: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub asset_url: String,
+}
+
+/// Fetch the latest GitHub release for `owner/repo` and pick the best Linux asset.
+pub fn resolve_latest_github_asset(repo: &str) -> Result<ResolvedReleaseAsset> {
+    let clean_repo = repo.trim();
+    if !clean_repo.contains('/') {
+        return Err(AetherError::Other(format!(
+            "Repositorio GitHub inválido '{clean_repo}' (usa formato owner/repo)"
+        )));
+    }
+    let url = format!("https://api.github.com/repos/{clean_repo}/releases/latest");
+    let mut response = ureq::get(&url)
+        .header(
+            "User-Agent",
+            "AetherInstall/0.1.0 (+https://github.com/zSnowww/AetherInstall)",
+        )
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| AetherError::Network(e.to_string()))?;
+
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| AetherError::Network(e.to_string()))?;
+    let release: GitHubRelease = serde_json::from_str(&body)?;
+    let version = parse_semver_str(&release.tag_name).unwrap_or_else(|| release.tag_name.clone());
+
+    let best = release
+        .assets
+        .into_iter()
+        .map(|a| (score_linux_asset(&a.name), a))
+        .filter(|(score, _)| *score > 0)
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, a)| a)
+        .ok_or_else(|| {
+            AetherError::Network(format!(
+                "No se encontró un asset Linux compatible (.tar.*, .AppImage, .zip) en {clean_repo}"
+            ))
+        })?;
+
+    Ok(ResolvedReleaseAsset {
+        version,
+        release_url: release.html_url,
+        asset_name: best.name,
+        asset_url: best.browser_download_url,
+    })
+}
+
 /// Check GitHub Releases API (`owner/repo`) for a newer version of an installed app.
 pub fn check_github_update(app: &InstalledApp) -> Result<UpdateCheckResult> {
     let repo = app
