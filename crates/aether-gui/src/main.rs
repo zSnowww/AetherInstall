@@ -807,8 +807,35 @@ fn open_manager_window(app: &adw::Application) {
     ));
     header.pack_start(&open_pkg_btn);
 
-    let import_btn = gtk4::Button::with_label("Importar lote…");
-    import_btn.set_tooltip_text(Some("Importar manifiesto .json o lista .txt de paquetes"));
+    let import_btn = gtk4::MenuButton::builder()
+        .label("Importar lote")
+        .tooltip_text("Instalar varios paquetes, una carpeta entera o un manifiesto .json/.txt")
+        .build();
+
+    let import_popover = gtk4::Popover::new();
+    let pop_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    pop_box.set_margin_top(6);
+    pop_box.set_margin_bottom(6);
+    pop_box.set_margin_start(6);
+    pop_box.set_margin_end(6);
+
+    let batch_files_btn = gtk4::Button::with_label("Varios paquetes (.tar.*, .zip, .AppImage)…");
+    batch_files_btn.add_css_class("flat");
+    batch_files_btn.set_halign(gtk4::Align::Fill);
+
+    let batch_folder_btn = gtk4::Button::with_label("Carpeta con paquetes…");
+    batch_folder_btn.add_css_class("flat");
+    batch_folder_btn.set_halign(gtk4::Align::Fill);
+
+    let batch_manifest_btn = gtk4::Button::with_label("Manifiesto (.json / .txt)…");
+    batch_manifest_btn.add_css_class("flat");
+    batch_manifest_btn.set_halign(gtk4::Align::Fill);
+
+    pop_box.append(&batch_files_btn);
+    pop_box.append(&batch_folder_btn);
+    pop_box.append(&batch_manifest_btn);
+    import_popover.set_child(Some(&pop_box));
+    import_btn.set_popover(Some(&import_popover));
     header.pack_start(&import_btn);
 
     let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
@@ -915,47 +942,169 @@ fn open_manager_window(app: &adw::Application) {
         });
     });
 
-    let app_imp = app.clone();
-    let win_imp = win.clone();
-    let toast_imp = toast_overlay.clone();
-    let rf_imp = refresh_fn.clone();
-    import_btn.connect_clicked(move |_| {
-        let filter = gtk4::FileFilter::new();
-        filter.set_name(Some("Lote AetherInstall (.json, .txt)"));
-        filter.add_pattern("*.json");
-        filter.add_pattern("*.txt");
-        let filters = gio::ListStore::new::<gtk4::FileFilter>();
-        filters.append(&filter);
+    // Batch option 1: Select multiple archive/AppImage files directly
+    {
+        let app_bf = app.clone();
+        let win_bf = win.clone();
+        let rf_bf = refresh_fn.clone();
+        let pop_bf = import_popover.clone();
+        batch_files_btn.connect_clicked(move |_| {
+            pop_bf.popdown();
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Paquetes Linux (.tar.*, .zip, .AppImage)"));
+            for pat in [
+                "*.tar.gz",
+                "*.tgz",
+                "*.tar.xz",
+                "*.txz",
+                "*.tar.zst",
+                "*.tzst",
+                "*.tar.bz2",
+                "*.tbz2",
+                "*.tar",
+                "*.zip",
+                "*.AppImage",
+                "*.appimage",
+            ] {
+                filter.add_pattern(pat);
+            }
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
 
-        let dialog = gtk4::FileDialog::builder()
-            .title("Importar manifiesto de paquetes en lote")
-            .filters(&filters)
-            .build();
-        let app_d = app_imp.clone();
-        let toast_d = toast_imp.clone();
-        let rf_d = rf_imp.clone();
-        dialog.open(Some(&win_imp), gio::Cancellable::NONE, move |res| {
-            if let Ok(file) = res
-                && let Some(path) = file.path()
-            {
-                match load_bundle(&path) {
-                    Ok(manifest) => {
-                        let base_dir = path.parent().map(Path::to_path_buf);
-                        let label = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
-                        open_batch_window(&app_d, manifest, base_dir, label, Some(rf_d.clone()));
+            let dialog = gtk4::FileDialog::builder()
+                .title("Seleccionar varios paquetes para instalar en lote")
+                .filters(&filters)
+                .build();
+            let app_d = app_bf.clone();
+            let rf_d = rf_bf.clone();
+            dialog.open_multiple(Some(&win_bf), gio::Cancellable::NONE, move |res| {
+                if let Ok(list) = res {
+                    let mut paths = Vec::new();
+                    for i in 0..list.n_items() {
+                        if let Some(obj) = list.item(i)
+                            && let Ok(file) = obj.downcast::<gio::File>()
+                            && let Some(p) = file.path()
+                        {
+                            paths.push(p);
+                        }
                     }
-                    Err(e) => {
-                        toast_d.add_toast(adw::Toast::new(&format!(
-                            "No se pudo leer el manifiesto: {e}"
-                        )));
+                    if !paths.is_empty()
+                        && let Ok(manifest) = bundle_from_paths(&paths)
+                    {
+                        open_batch_window(
+                            &app_d,
+                            manifest,
+                            None,
+                            format!("{} archivos seleccionados", paths.len()),
+                            Some(rf_d.clone()),
+                        );
                     }
                 }
-            }
+            });
         });
-    });
+    }
+
+    // Batch option 2: Select an entire folder containing packages
+    {
+        let app_fd = app.clone();
+        let win_fd = win.clone();
+        let toast_fd = toast_overlay.clone();
+        let rf_fd = refresh_fn.clone();
+        let pop_fd = import_popover.clone();
+        batch_folder_btn.connect_clicked(move |_| {
+            pop_fd.popdown();
+            let dialog = gtk4::FileDialog::builder()
+                .title("Seleccionar carpeta con paquetes (.tar.*, .zip, .AppImage)")
+                .build();
+            let app_d = app_fd.clone();
+            let toast_d = toast_fd.clone();
+            let rf_d = rf_fd.clone();
+            dialog.select_folder(Some(&win_fd), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(folder) = file.path()
+                {
+                    match bundle_from_paths(std::slice::from_ref(&folder)) {
+                        Ok(manifest) if !manifest.packages.is_empty() => {
+                            let label = folder
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| folder.display().to_string());
+                            open_batch_window(
+                                &app_d,
+                                manifest,
+                                Some(folder),
+                                format!("Carpeta: {label}"),
+                                Some(rf_d.clone()),
+                            );
+                        }
+                        Ok(_) => {
+                            toast_d.add_toast(adw::Toast::new(
+                                "No se encontraron paquetes (.tar.*, .zip, .AppImage) en esa carpeta",
+                            ));
+                        }
+                        Err(e) => {
+                            toast_d.add_toast(adw::Toast::new(&format!(
+                                "No se pudo leer la carpeta: {e}"
+                            )));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    // Batch option 3: Import a .json or .txt bundle manifest
+    {
+        let app_imp = app.clone();
+        let win_imp = win.clone();
+        let toast_imp = toast_overlay.clone();
+        let rf_imp = refresh_fn.clone();
+        let pop_imp = import_popover.clone();
+        batch_manifest_btn.connect_clicked(move |_| {
+            pop_imp.popdown();
+            let filter = gtk4::FileFilter::new();
+            filter.set_name(Some("Manifiesto AetherInstall (.json, .txt)"));
+            filter.add_pattern("*.json");
+            filter.add_pattern("*.txt");
+            let filters = gio::ListStore::new::<gtk4::FileFilter>();
+            filters.append(&filter);
+
+            let dialog = gtk4::FileDialog::builder()
+                .title("Importar manifiesto de paquetes en lote")
+                .filters(&filters)
+                .build();
+            let app_d = app_imp.clone();
+            let toast_d = toast_imp.clone();
+            let rf_d = rf_imp.clone();
+            dialog.open(Some(&win_imp), gio::Cancellable::NONE, move |res| {
+                if let Ok(file) = res
+                    && let Some(path) = file.path()
+                {
+                    match load_bundle(&path) {
+                        Ok(manifest) => {
+                            let base_dir = path.parent().map(Path::to_path_buf);
+                            let label = path
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path.display().to_string());
+                            open_batch_window(
+                                &app_d,
+                                manifest,
+                                base_dir,
+                                label,
+                                Some(rf_d.clone()),
+                            );
+                        }
+                        Err(e) => {
+                            toast_d.add_toast(adw::Toast::new(&format!(
+                                "No se pudo leer el manifiesto: {e}"
+                            )));
+                        }
+                    }
+                }
+            });
+        });
+    }
 
     let win_exp = win.clone();
     let toast_exp = toast_overlay.clone();
