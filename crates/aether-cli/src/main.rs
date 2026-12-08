@@ -93,6 +93,8 @@ enum Commands {
     },
     /// Link a registered app to a GitHub repository (owner/repo) for update checks
     SetRepo { slug: String, repo: String },
+    /// Manually set the recorded version of a registered app (useful for AppImages without metadata)
+    SetVersion { slug: String, version: String },
     /// Check GitHub Releases for newer versions
     CheckUpdates { slug: Option<String> },
     /// Register AetherInstall as default XDG MIME handler (opt-in)
@@ -342,6 +344,13 @@ fn run() -> aether_core::Result<()> {
         Commands::SetRepo { slug, repo } => {
             if registry.set_github_repo(&slug, Some(&repo))? {
                 println!("✓ '{}' vinculado a github.com/{}", slug, repo);
+            } else {
+                return Err(aether_core::AetherError::AppNotRegistered(slug));
+            }
+        }
+        Commands::SetVersion { slug, version } => {
+            if registry.set_version(&slug, &version)? {
+                println!("✓ Versión de '{}' actualizada a v{}", slug, version);
             } else {
                 return Err(aether_core::AetherError::AppNotRegistered(slug));
             }

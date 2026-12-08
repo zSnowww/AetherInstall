@@ -159,6 +159,14 @@ impl Registry {
         Ok(updated > 0)
     }
 
+    pub fn set_version(&self, slug: &str, version: &str) -> Result<bool> {
+        let updated = self.conn.execute(
+            "UPDATE apps SET version = ?1, updated_at = ?2 WHERE slug = ?3",
+            params![version, Utc::now().to_rfc3339(), slug],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn record_snapshot(
         &self,
         slug: &str,

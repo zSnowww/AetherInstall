@@ -1,9 +1,12 @@
 use crate::model::VersionRelation;
 use regex::Regex;
 use std::cmp::Ordering;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::Path;
+use std::process::Command;
 use std::sync::OnceLock;
+use walkdir::WalkDir;
 
 const ARCHIVE_EXTS: &[&str] = &[
     ".tar.gz",
@@ -158,6 +161,103 @@ pub fn extract_version_from_dir(app_dir: &Path) -> Option<String> {
     }
 
     None
+}
+
+/// Detect whether a file is an AppImage Type 2 binary (checks ELF + "AI\x02" magic at offset 8).
+pub fn is_appimage_binary(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    n >= 11 && &head[0..4] == b"\x7fELF" && head[8] == b'A' && head[9] == b'I' && head[10] == 2
+}
+
+/// Probe embedded `.desktop`, AppStream metainfo, or Electron `package.json` inside an AppImage.
+pub fn extract_appimage_version(appimage_path: &Path) -> Option<String> {
+    if !appimage_path.is_file() || !is_appimage_binary(appimage_path) {
+        return None;
+    }
+
+    let tmp_name = format!(
+        "aether-appimage-ver-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp = std::env::temp_dir().join(tmp_name);
+    fs::create_dir_all(&tmp).ok()?;
+
+    let mut found: Option<String> = None;
+
+    for pattern in [
+        "*.desktop",
+        "usr/share/applications/*.desktop",
+        "usr/share/metainfo/*.xml",
+        "resources/app/package.json",
+    ] {
+        let _ = Command::new(appimage_path)
+            .args(["--appimage-extract", pattern])
+            .current_dir(&tmp)
+            .env("APPIMAGE_EXTRACT_AND_RUN", "0")
+            .output();
+
+        let sq = tmp.join("squashfs-root");
+        if !sq.is_dir() {
+            continue;
+        }
+
+        for entry in WalkDir::new(&sq).max_depth(4).into_iter().flatten() {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let bn = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let Ok(txt) = fs::read_to_string(p) else {
+                continue;
+            };
+            if bn.ends_with(".desktop") {
+                for line in txt.lines() {
+                    if let Some(val) = line.strip_prefix("X-AppImage-Version=")
+                        && let Some(v) = parse_semver_str(val)
+                    {
+                        found = Some(v);
+                        break;
+                    }
+                }
+            } else if bn.ends_with(".xml") {
+                if let Some(idx) = txt.find("<release") {
+                    let slice = &txt[idx..txt.len().min(idx + 200)];
+                    if let Some(vidx) = slice.find("version=\"") {
+                        let rest = &slice[vidx + 9..];
+                        if let Some(end) = rest.find('"')
+                            && let Some(v) = parse_semver_str(&rest[..end])
+                        {
+                            found = Some(v);
+                        }
+                    }
+                }
+            } else if bn == "package.json" {
+                found = read_version_from_json_text(&txt, "package.json");
+            }
+
+            if found.is_some() {
+                break;
+            }
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    found
 }
 
 fn version_key(v: &str) -> Option<(Vec<u64>, bool, String)> {

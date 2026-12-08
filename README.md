@@ -6,6 +6,20 @@
 
 <p align="center">Portable application installer, batch importer, and rollback manager for Linux. Written in Rust with GTK4 and Libadwaita.</p>
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/installer.png" alt="AetherInstall package inspection dialog showing version diff and SHA-256" width="520" height="360" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/manager.png" alt="AetherInstall installed apps manager with history, GitHub linking, and uninstall actions" width="680" />
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/batch.png" alt="AetherInstall batch import window with local, GitHub, and URL sources" width="580" />
+</p>
+
 ## What it does
 
 A `.tar.gz` or `.zip` download on Linux can contain a precompiled desktop app, a source tree with a `Makefile`, or plain files. AetherInstall opens those archives before touching your system, identifies what is inside, and lets you install, update, extract, or roll back without running shell scripts by hand.
@@ -17,7 +31,8 @@ What ships in `v0.1.0`:
 - Path-traversal and symlink-escape blocking during extraction, SHA-256 hashing on every inspected package, and `SHA256SUMS` / `.sha256` verification when installing from GitHub Releases.
 - Atomic directory swaps that move the previous version into `~/.local/share/aether-install/snapshots/` (keeping the last 3 snapshots for one-click rollback) while preserving customized `.desktop` entries.
 - `.DirIcon`, SVG, and PNG extraction from `.AppImage` files for desktop launchers.
-- SQLite registry (`apps`, `snapshots`, `history`) in `~/.local/share/aether-install/registry.db`, plus `scan` to adopt existing portable apps already sitting in `~/.local/share`.
+- SQLite registry (`apps`, `snapshots`, `history`) in `~/.local/share/aether-install/registry.db`, a per-app history and rollback snapshot dialog in the GUI, and `scan` to adopt existing portable apps already sitting in `~/.local/share`.
+- AppImage Type-2 version probing (`.desktop`, AppStream metainfo, `package.json`) with manual version editing (`set-version` or the inline metadata popover) when an AppImage omits version metadata.
 - Drag-and-drop onto the window, multi-file and folder batch installs, declarative `aether-bundle.json` / `.txt` import and export, and direct installs or updates from `owner/repo` on GitHub Releases.
 
 ## Workspace layout
@@ -101,8 +116,9 @@ aether-install-cli list
 aether-install-cli snapshots my-app
 aether-install-cli rollback my-app
 
-# Link a GitHub repo, check for updates, or install directly from GitHub/URL
+# Link a GitHub repo, set version manually, check updates, or install from GitHub/URL
 aether-install-cli set-repo my-app owner/repo
+aether-install-cli set-version my-app 1.2.3
 aether-install-cli check-updates
 aether-install-cli install-remote BurntSushi/ripgrep
 

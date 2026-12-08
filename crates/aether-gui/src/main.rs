@@ -882,7 +882,11 @@ fn open_scan_adopt_dialog(
         lbl.add_css_class("heading");
         lbl.set_xalign(0.0);
         top.append(&lbl);
-        top.append(&badge_label(&format!("v{}", cand.version), "badge-new"));
+        if cand.version == "0.0.0" || cand.version.trim().is_empty() {
+            top.append(&badge_label("Sin versión", "badge-same"));
+        } else {
+            top.append(&badge_label(&format!("v{}", cand.version), "badge-new"));
+        }
         col.append(&top);
 
         let plbl = gtk4::Label::new(Some(&cand.install_dir.display().to_string()));
@@ -1095,6 +1099,189 @@ fn open_remote_install_dialog(
         });
     });
 
+    win.present();
+}
+
+fn open_history_snapshots_dialog(
+    gtk_app: &adw::Application,
+    installed: &InstalledApp,
+    toast_overlay: &adw::ToastOverlay,
+    refresh_fn: RefreshCallback,
+) {
+    let win = adw::ApplicationWindow::builder()
+        .application(gtk_app)
+        .title(format!("Historial y snapshots: {}", installed.title))
+        .default_width(600)
+        .default_height(480)
+        .build();
+    win.add_css_class("aether-window");
+    bind_escape_to_close(&win);
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some(&format!(
+        "Historial: {}",
+        installed.title
+    )))));
+    toolbar_view.add_top_bar(&header);
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+    body.set_margin_top(18);
+    body.set_margin_bottom(20);
+    body.set_margin_start(22);
+    body.set_margin_end(22);
+
+    let data_res = Registry::open_default().and_then(|reg| {
+        let snaps = reg.list_snapshots(&installed.slug)?;
+        let hist = reg.list_history(Some(&installed.slug), 30)?;
+        Ok((snaps, hist))
+    });
+
+    match data_res {
+        Err(err) => {
+            let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            err_box.add_css_class("aether-error-card");
+            let t = gtk4::Label::new(Some("No se pudo leer el historial SQLite"));
+            t.add_css_class("heading");
+            t.set_xalign(0.0);
+            let m = gtk4::Label::new(Some(&err.to_string()));
+            m.set_xalign(0.0);
+            m.set_wrap(true);
+            err_box.append(&t);
+            err_box.append(&m);
+            body.append(&err_box);
+        }
+        Ok((snaps, hist)) => {
+            let snap_hdr =
+                gtk4::Label::new(Some(&format!("Snapshots de rollback ({})", snaps.len())));
+            snap_hdr.add_css_class("heading");
+            snap_hdr.set_xalign(0.0);
+            body.append(&snap_hdr);
+
+            if snaps.is_empty() {
+                let empty_snap = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                empty_snap.add_css_class("aether-card");
+                let lbl = gtk4::Label::new(Some(
+                    "Todavía no hay snapshots guardados. Al actualizar esta app, la versión anterior se guarda aquí automáticamente para restaurarla en un clic.",
+                ));
+                lbl.set_xalign(0.0);
+                lbl.set_wrap(true);
+                lbl.add_css_class("dim-meta");
+                empty_snap.append(&lbl);
+                body.append(&empty_snap);
+            } else {
+                for snap in snaps {
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+                    row.add_css_class("aether-app-row");
+
+                    let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+                    col.set_hexpand(true);
+                    let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                    top.append(&badge_label(&format!("v{}", snap.version), "badge-update"));
+                    let ts_short: String = snap.created_at.chars().take(19).collect();
+                    let ts_lbl = gtk4::Label::new(Some(&ts_short.replace('T', " ")));
+                    ts_lbl.add_css_class("dim-meta");
+                    top.append(&ts_lbl);
+                    col.append(&top);
+
+                    let path_lbl = gtk4::Label::new(Some(&snap.snapshot_dir.display().to_string()));
+                    path_lbl.set_xalign(0.0);
+                    path_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                    path_lbl.add_css_class("mono-path");
+                    col.append(&path_lbl);
+                    row.append(&col);
+
+                    let restore_btn = gtk4::Button::with_label("Restaurar");
+                    restore_btn.add_css_class("suggested-action");
+                    restore_btn.set_valign(gtk4::Align::Center);
+                    let slug = installed.slug.clone();
+                    let snap_id = snap.id;
+                    let win_r = win.clone();
+                    let toast_r = toast_overlay.clone();
+                    let rf_r = refresh_fn.clone();
+                    restore_btn.connect_clicked(move |_| {
+                        match Registry::open_default()
+                            .and_then(|r| rollback_app(&slug, Some(snap_id), &r))
+                        {
+                            Ok(restored) => {
+                                toast_r.add_toast(adw::Toast::new(&format!(
+                                    "{} restaurado a v{}",
+                                    restored.title, restored.version
+                                )));
+                                if let Some(f) = rf_r.borrow().as_ref() {
+                                    f();
+                                }
+                                win_r.close();
+                            }
+                            Err(e) => {
+                                toast_r.add_toast(adw::Toast::new(&format!(
+                                    "Error al restaurar: {e}"
+                                )));
+                            }
+                        }
+                    });
+                    row.append(&restore_btn);
+                    body.append(&row);
+                }
+            }
+
+            let hist_hdr =
+                gtk4::Label::new(Some(&format!("Historial de actividad ({})", hist.len())));
+            hist_hdr.add_css_class("heading");
+            hist_hdr.set_xalign(0.0);
+            hist_hdr.set_margin_top(6);
+            body.append(&hist_hdr);
+
+            if hist.is_empty() {
+                let empty_hist = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                empty_hist.add_css_class("aether-card");
+                let lbl = gtk4::Label::new(Some("Sin eventos registrados para esta aplicación."));
+                lbl.set_xalign(0.0);
+                lbl.add_css_class("dim-meta");
+                empty_hist.append(&lbl);
+                body.append(&empty_hist);
+            } else {
+                for entry in hist {
+                    let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                    row.add_css_class("aether-app-row");
+
+                    let (act_txt, act_cls) = match entry.action.as_str() {
+                        "install" => ("Instalación", "badge-new"),
+                        "update" => ("Actualización", "badge-update"),
+                        "rollback" => ("Rollback", "badge-downgrade"),
+                        "adopt" => ("Adoptada", "badge-same"),
+                        "uninstall" => ("Desinstalada", "badge-warn"),
+                        other => (other, "badge-same"),
+                    };
+                    row.append(&badge_label(act_txt, act_cls));
+
+                    let ver_txt = match (&entry.from_version, &entry.to_version) {
+                        (Some(f), Some(t)) => format!("v{f} -> v{t}"),
+                        (None, Some(t)) if t != "0.0.0" => format!("v{t}"),
+                        (Some(f), None) => format!("v{f}"),
+                        _ => "Sin versión".to_string(),
+                    };
+                    let ver_lbl = gtk4::Label::new(Some(&ver_txt));
+                    ver_lbl.set_xalign(0.0);
+                    ver_lbl.set_hexpand(true);
+                    row.append(&ver_lbl);
+
+                    let ts_short: String = entry.timestamp.chars().take(19).collect();
+                    let ts_lbl = gtk4::Label::new(Some(&ts_short.replace('T', " ")));
+                    ts_lbl.add_css_class("mono-path");
+                    row.append(&ts_lbl);
+                    body.append(&row);
+                }
+            }
+        }
+    }
+
+    scroll.set_child(Some(&body));
+    toolbar_view.set_content(Some(&scroll));
+    win.set_content(Some(&toolbar_view));
     win.present();
 }
 
@@ -1656,7 +1843,11 @@ fn populate_manager_list(
         name_lbl.add_css_class("heading");
         name_lbl.set_xalign(0.0);
         top_line.append(&name_lbl);
-        top_line.append(&badge_label(&format!("v{}", app.version), "badge-new"));
+        if app.version == "0.0.0" || app.version.trim().is_empty() {
+            top_line.append(&badge_label("Sin versión", "badge-same"));
+        } else {
+            top_line.append(&badge_label(&format!("v{}", app.version), "badge-new"));
+        }
         if app.rollback_count > 0 {
             top_line.append(&badge_label(
                 &format!("{} rollback", app.rollback_count),
@@ -1707,64 +1898,104 @@ fn populate_manager_list(
         }
 
         {
+            let hist_btn = gtk4::Button::from_icon_name("document-open-recent-symbolic");
+            hist_btn.set_tooltip_text(Some("Historial y snapshots de rollback"));
+            set_a11y_label(
+                &hist_btn,
+                &format!("Historial y snapshots de {}", app.title),
+            );
+            let ga_h = gtk_app.clone();
+            let app_h = app.clone();
+            let toast_h = toast_overlay.clone();
+            let rf_h = refresh_fn.clone();
+            hist_btn.connect_clicked(move |_| {
+                open_history_snapshots_dialog(&ga_h, &app_h, &toast_h, rf_h.clone());
+            });
+            btns.append(&hist_btn);
+        }
+
+        {
             let link_tip = app
                 .github_repo
                 .as_deref()
-                .map(|r| format!("GitHub: {r}"))
-                .unwrap_or_else(|| "Vincular repositorio GitHub (owner/repo)".to_string());
+                .map(|r| format!("Metadatos y GitHub: {r}"))
+                .unwrap_or_else(|| "Editar versión y repositorio GitHub".to_string());
             let link_btn = gtk4::MenuButton::builder()
                 .icon_name("insert-link-symbolic")
                 .tooltip_text(&link_tip)
                 .build();
             set_a11y_label(&link_btn, &link_tip);
             let link_pop = gtk4::Popover::new();
-            let lp_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-            lp_outer.set_margin_top(8);
-            lp_outer.set_margin_bottom(8);
-            lp_outer.set_margin_start(8);
-            lp_outer.set_margin_end(8);
+            let lp_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+            lp_outer.set_margin_top(10);
+            lp_outer.set_margin_bottom(10);
+            lp_outer.set_margin_start(10);
+            lp_outer.set_margin_end(10);
+
+            let ver_lbl = gtk4::Label::new(Some("Versión instalada"));
+            ver_lbl.set_xalign(0.0);
+            ver_lbl.add_css_class("field-label");
+            let ver_entry = gtk4::Entry::builder()
+                .placeholder_text("ej. 1.0.0")
+                .width_chars(24)
+                .build();
+            ver_lbl.set_mnemonic_widget(Some(&ver_entry));
+            set_a11y_label(&ver_entry, "Versión instalada");
+            if app.version != "0.0.0" {
+                ver_entry.set_text(&app.version);
+            }
+
             let lp_lbl = gtk4::Label::new(Some("Repositorio GitHub (owner/repo)"));
             lp_lbl.set_xalign(0.0);
             lp_lbl.add_css_class("field-label");
-            let lp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             let repo_entry = gtk4::Entry::builder()
                 .placeholder_text("owner/repo")
-                .width_chars(22)
+                .width_chars(24)
                 .build();
             lp_lbl.set_mnemonic_widget(Some(&repo_entry));
             set_a11y_label(&repo_entry, "Repositorio GitHub en formato owner/repo");
             if let Some(r) = &app.github_repo {
                 repo_entry.set_text(r);
             }
+
             let save_repo_btn = gtk4::Button::with_label("Guardar");
             save_repo_btn.add_css_class("suggested-action");
-            let save_enter = save_repo_btn.clone();
-            repo_entry.connect_activate(move |_| save_enter.emit_clicked());
+            save_repo_btn.set_halign(gtk4::Align::End);
+            let save_enter1 = save_repo_btn.clone();
+            repo_entry.connect_activate(move |_| save_enter1.emit_clicked());
+            let save_enter2 = save_repo_btn.clone();
+            ver_entry.connect_activate(move |_| save_enter2.emit_clicked());
             let slug_r = app.slug.clone();
             let toast_r = toast_overlay.clone();
             let rf_r = refresh_fn.clone();
             let pop_r = link_pop.clone();
             let entry_r = repo_entry.clone();
+            let entry_v = ver_entry.clone();
             save_repo_btn.connect_clicked(move |_| {
-                let val = entry_r.text().trim().to_string();
-                let opt = if val.is_empty() {
+                let repo_val = entry_r.text().trim().to_string();
+                let ver_val = entry_v.text().trim().to_string();
+                let opt = if repo_val.is_empty() {
                     None
                 } else {
-                    Some(val.as_str())
+                    Some(repo_val.as_str())
                 };
                 if let Ok(reg) = Registry::open_default() {
                     let _ = reg.set_github_repo(&slug_r, opt);
+                    if !ver_val.is_empty() {
+                        let _ = reg.set_version(&slug_r, ver_val.trim_start_matches('v'));
+                    }
                 }
                 pop_r.popdown();
-                toast_r.add_toast(adw::Toast::new("Repositorio GitHub actualizado"));
+                toast_r.add_toast(adw::Toast::new("Metadatos actualizados"));
                 if let Some(f) = rf_r.borrow().as_ref() {
                     f();
                 }
             });
-            lp_box.append(&repo_entry);
-            lp_box.append(&save_repo_btn);
+            lp_outer.append(&ver_lbl);
+            lp_outer.append(&ver_entry);
             lp_outer.append(&lp_lbl);
-            lp_outer.append(&lp_box);
+            lp_outer.append(&repo_entry);
+            lp_outer.append(&save_repo_btn);
             link_pop.set_child(Some(&lp_outer));
             link_btn.set_popover(Some(&link_pop));
             btns.append(&link_btn);

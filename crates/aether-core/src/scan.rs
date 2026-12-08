@@ -1,7 +1,9 @@
 use crate::db::Registry;
 use crate::error::Result;
 use crate::model::{DiscoveredApp, InstalledApp};
-use crate::version::{extract_version_from_dir, make_slug};
+use crate::version::{
+    extract_appimage_version, extract_version_from_dir, make_slug, parse_semver_str,
+};
 use crate::xdg;
 use chrono::Utc;
 use std::collections::HashSet;
@@ -103,13 +105,29 @@ pub fn scan_existing_apps(registry: &Registry) -> Result<Vec<DiscoveredApp>> {
             continue;
         }
 
-        let slug = make_slug(&stem);
+        let title = fields.name.unwrap_or_else(|| stem.clone());
+        let slug_source = if stem.to_lowercase().starts_with("appimagekit") {
+            title
+                .split(" (")
+                .next()
+                .unwrap_or(&title)
+                .trim()
+                .to_string()
+        } else {
+            stem.clone()
+        };
+        let slug = make_slug(&slug_source);
         if registered.contains(&slug) || !seen_dirs.insert(app_dir.clone()) {
             continue;
         }
 
-        let title = fields.name.unwrap_or_else(|| stem.clone());
-        let version = extract_version_from_dir(&app_dir).unwrap_or_else(|| "0.0.0".to_string());
+        let version = fields
+            .appimage_version
+            .as_deref()
+            .and_then(parse_semver_str)
+            .or_else(|| extract_version_from_dir(&app_dir))
+            .or_else(|| extract_appimage_version(&real_exe))
+            .unwrap_or_else(|| "0.0.0".to_string());
         let icon_path = fields
             .icon
             .unwrap_or_else(|| "application-x-executable".to_string());
@@ -159,6 +177,7 @@ struct DesktopFields {
     exec: Option<String>,
     icon: Option<String>,
     entry_type: Option<String>,
+    appimage_version: Option<String>,
     no_display: bool,
     hidden: bool,
 }
@@ -182,6 +201,7 @@ fn parse_desktop_fields(text: &str) -> DesktopFields {
                 "Exec" => f.exec = Some(val.to_string()),
                 "Icon" => f.icon = Some(val.to_string()),
                 "Type" => f.entry_type = Some(val.to_string()),
+                "X-AppImage-Version" => f.appimage_version = Some(val.to_string()),
                 "NoDisplay" => f.no_display = val.eq_ignore_ascii_case("true"),
                 "Hidden" => f.hidden = val.eq_ignore_ascii_case("true"),
                 _ => {}

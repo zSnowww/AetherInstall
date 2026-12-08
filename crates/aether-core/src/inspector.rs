@@ -2,8 +2,8 @@ use crate::db::Registry;
 use crate::error::{AetherError, Result};
 use crate::model::{ArchiveFormat, PackageInspection, PackageKind, VersionRelation};
 use crate::version::{
-    compare_versions, extract_version_from_dir, make_slug, parse_semver_str, pretty_name,
-    read_version_from_json_text, strip_archive_ext,
+    compare_versions, extract_appimage_version, extract_version_from_dir, make_slug,
+    parse_semver_str, pretty_name, read_version_from_json_text, strip_archive_ext,
 };
 use crate::xdg;
 use bzip2::read::BzDecoder;
@@ -265,7 +265,7 @@ pub fn inspect_package(path: &Path, registry: Option<&Registry>) -> Result<Packa
     let sha256 = compute_file_sha256(&abs_path)?;
 
     if format == ArchiveFormat::AppImage {
-        let new_version = parse_semver_str(&base);
+        let new_version = extract_appimage_version(&abs_path).or_else(|| parse_semver_str(&base));
         let (exist_dir, exist_desktop) = xdg::find_existing_install(&slug, None, registry);
         let old_version = exist_dir.as_deref().and_then(extract_version_from_dir);
         let relation = if exist_dir.is_some() {
