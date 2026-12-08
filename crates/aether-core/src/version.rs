@@ -120,7 +120,6 @@ pub fn extract_version_from_dir(app_dir: &Path) -> Option<String> {
         return None;
     }
 
-    // 1. AetherInstall / legacy Gokko receipts
     for receipt in [".aether-install.json", ".gokko-install.json"] {
         let p = app_dir.join(receipt);
         if p.is_file()
@@ -131,7 +130,6 @@ pub fn extract_version_from_dir(app_dir: &Path) -> Option<String> {
         }
     }
 
-    // 2. Electron / VS Code / Node / IDE metadata
     for rel in [
         "resources/app/product.json",
         "resources/app/package.json",
@@ -147,7 +145,6 @@ pub fn extract_version_from_dir(app_dir: &Path) -> Option<String> {
         }
     }
 
-    // 3. Plain version text files
     for rel in ["VERSION", "version.txt", "version"] {
         let p = app_dir.join(rel);
         if p.is_file()

@@ -51,7 +51,6 @@ pub fn find_existing_install(
     exec_basename: Option<&str>,
     registry: Option<&Registry>,
 ) -> (Option<PathBuf>, Option<PathBuf>) {
-    // 1. Check SQLite registry first
     if let Some(db) = registry
         && let Ok(Some(app)) = db.get_app(slug)
         && app.install_dir.is_dir()
@@ -64,21 +63,18 @@ pub fn find_existing_install(
         return (Some(app.install_dir), dp);
     }
 
-    // 2. Standard ~/.local/share/apps/<slug>
     let cand1 = apps_dir().join(slug);
     if cand1.is_dir() {
         let dp = desktop_dir().join(format!("{slug}.desktop"));
         return (Some(cand1), dp.is_file().then_some(dp));
     }
 
-    // 3. Direct ~/.local/share/<slug> (e.g. ~/.local/share/antigravity-ide)
     let cand2 = data_home().join(slug);
     if cand2.is_dir() {
         let dp = desktop_dir().join(format!("{slug}.desktop"));
         return (Some(cand2), dp.is_file().then_some(dp));
     }
 
-    // 4. Scan ~/.local/share/applications/*.desktop for matching slug or Exec basename
     let ddir = desktop_dir();
     if let Ok(entries) = fs::read_dir(&ddir) {
         let slug_low = slug.to_lowercase();

@@ -1,6 +1,6 @@
 [package]
 name = "aether-cli"
-description = "CLI frontend for AetherInstall — universal portable app installer for Linux"
+description = "CLI frontend for AetherInstall: portable app installer and rollback manager for Linux"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

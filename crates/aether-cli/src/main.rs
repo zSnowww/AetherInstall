@@ -420,7 +420,7 @@ fn print_batch_summary(summary: &aether_core::BatchSummary, json: bool) -> aethe
                 BatchOutcomeKind::SkippedSame => "•",
                 BatchOutcomeKind::Failed => "✗",
             };
-            println!("  {icon} {} — {}", item.label, item.message);
+            println!("  {icon} {}: {}", item.label, item.message);
         }
     }
     Ok(())

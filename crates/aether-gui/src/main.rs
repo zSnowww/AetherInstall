@@ -27,17 +27,8 @@ fn load_styles() {
         return;
     };
 
-    let base_provider = gtk4::CssProvider::new();
-    base_provider.load_from_string(EMBEDDED_CSS);
-    gtk4::style_context_add_provider_for_display(
-        &display,
-        &base_provider,
-        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-    );
-
-    // Optional user override CSS (e.g. desktop theme styling)
     if let Some(cfg) = dirs::config_dir() {
-        for rel in ["aether-install/style.css", "gokko-finder/finder.css"] {
+        for rel in ["gokko-finder/finder.css", "aether-install/style.css"] {
             let p = cfg.join(rel);
             if p.is_file() {
                 let user_provider = gtk4::CssProvider::new();
@@ -50,6 +41,32 @@ fn load_styles() {
             }
         }
     }
+
+    let base_provider = gtk4::CssProvider::new();
+    base_provider.load_from_string(EMBEDDED_CSS);
+    gtk4::style_context_add_provider_for_display(
+        &display,
+        &base_provider,
+        gtk4::STYLE_PROVIDER_PRIORITY_USER + 10,
+    );
+}
+
+fn bind_escape_to_close(win: &adw::ApplicationWindow) {
+    let key_ctrl = gtk4::EventControllerKey::new();
+    let w = win.clone();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            w.close();
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    win.add_controller(key_ctrl);
+}
+
+fn set_a11y_label(widget: &impl IsA<gtk4::Accessible>, label: &str) {
+    widget.update_property(&[gtk4::accessible::Property::Label(label)]);
 }
 
 fn clear_box(container: &gtk4::Box) {
@@ -83,6 +100,7 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
         .resizable(false)
         .build();
     win.add_css_class("aether-window");
+    bind_escape_to_close(&win);
 
     let toolbar_view = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
@@ -95,7 +113,6 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
     body.set_margin_start(24);
     body.set_margin_end(24);
 
-    // Top row: icon + title + subtitle + version badge
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 16);
     let icon = gtk4::Image::from_icon_name("package-x-generic");
     icon.set_pixel_size(58);
@@ -126,7 +143,6 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
     top.append(&title_col);
     body.append(&top);
 
-    // Info card
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     card.add_css_class("aether-card");
     let details_lbl = gtk4::Label::new(Some("Leyendo estructura del archivo en una sola pasada…"));
@@ -136,7 +152,6 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
     card.append(&details_lbl);
     body.append(&card);
 
-    // Progress bar + status
     let progress = gtk4::ProgressBar::new();
     progress.set_visible(false);
     body.append(&progress);
@@ -147,7 +162,6 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
     status_lbl.set_visible(false);
     body.append(&status_lbl);
 
-    // Spacer + Action bar
     let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     spacer.set_vexpand(true);
     body.append(&spacer);
@@ -160,7 +174,6 @@ fn open_installer_window(app: &adw::Application, archive_path: PathBuf) {
     win.set_content(Some(&toolbar_view));
     win.present();
 
-    // Background inspection thread
     let (tx, rx) = mpsc::channel::<Result<PackageInspection, String>>();
     let path_bg = archive_path.clone();
     thread::spawn(move || {
@@ -341,7 +354,6 @@ fn render_inspection(
 
     let info_rc = Rc::new(info);
 
-    // Uninstall button if already installed
     if info_rc.installed {
         let uninstall_btn = gtk4::Button::with_label("Desinstalar");
         uninstall_btn.add_css_class("destructive-action");
@@ -372,7 +384,6 @@ fn render_inspection(
         actions.append(&uninstall_btn);
     }
 
-    // Extract button (for archives, not AppImage)
     if info_rc.kind != PackageKind::AppImage {
         let extract_label = if info_rc.kind.is_installable() {
             "Solo extraer"
@@ -405,7 +416,6 @@ fn render_inspection(
         actions.append(&extract_btn);
     }
 
-    // Primary Install/Update button
     if info_rc.kind.is_installable() {
         let install_btn = gtk4::Button::with_label(&primary_label);
         install_btn.add_css_class("suggested-action");
@@ -588,11 +598,12 @@ fn open_batch_window(
 ) {
     let win = adw::ApplicationWindow::builder()
         .application(app)
-        .title("AetherInstall — Instalación en lote")
+        .title("AetherInstall: Instalación en lote")
         .default_width(580)
         .default_height(430)
         .build();
     win.add_css_class("aether-window");
+    bind_escape_to_close(&win);
 
     let toolbar_view = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
@@ -821,6 +832,7 @@ fn open_scan_adopt_dialog(
         .default_height(420)
         .build();
     win.add_css_class("aether-window");
+    bind_escape_to_close(&win);
 
     let toolbar_view = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
@@ -934,33 +946,41 @@ fn open_remote_install_dialog(
         .application(app)
         .title("Instalar desde GitHub o URL")
         .default_width(500)
-        .default_height(250)
+        .default_height(275)
         .resizable(false)
         .build();
     win.add_css_class("aether-window");
+    bind_escape_to_close(&win);
 
     let toolbar_view = adw::ToolbarView::new();
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&gtk4::Label::new(Some("Desde GitHub / URL"))));
     toolbar_view.add_top_bar(&header);
 
-    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
     body.set_margin_top(18);
     body.set_margin_bottom(20);
     body.set_margin_start(22);
     body.set_margin_end(22);
 
     let hint = gtk4::Label::new(Some(
-        "Introduce un repositorio GitHub (owner/repo) o una URL directa a un .tar.*, .zip o .AppImage. Si el release incluye SHA256SUMS, se verifica automáticamente.",
+        "Si el release de GitHub incluye SHA256SUMS o .sha256, el paquete se verifica antes de abrir el instalador.",
     ));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
     hint.add_css_class("dim-meta");
     body.append(&hint);
 
+    let field_lbl = gtk4::Label::new(Some("Repositorio GitHub (owner/repo) o URL directa"));
+    field_lbl.set_xalign(0.0);
+    field_lbl.add_css_class("field-label");
+    body.append(&field_lbl);
+
     let entry = gtk4::Entry::builder()
-        .placeholder_text("ej. BurntSushi/ripgrep  o  https://.../app-linux-x86_64.tar.gz")
+        .placeholder_text("BurntSushi/ripgrep  o  https://.../paquete.tar.gz")
         .build();
+    field_lbl.set_mnemonic_widget(Some(&entry));
+    set_a11y_label(&entry, "Repositorio GitHub o URL directa del paquete");
     if let Some(p) = prefill {
         entry.set_text(p);
     }
@@ -1004,6 +1024,11 @@ fn open_remote_install_dialog(
     let stat_d = status_lbl.clone();
     let act_d = actions.clone();
     let toast_d = toast_overlay.clone();
+
+    let dl_btn_enter = dl_btn.clone();
+    entry.connect_activate(move |_| {
+        dl_btn_enter.emit_clicked();
+    });
 
     dl_btn.connect_clicked(move |_| {
         let src = entry_d.text().trim().to_string();
@@ -1131,14 +1156,17 @@ fn open_manager_window(app: &adw::Application) {
 
     let refresh_btn = gtk4::Button::from_icon_name("view-refresh-symbolic");
     refresh_btn.set_tooltip_text(Some("Recargar lista"));
+    set_a11y_label(&refresh_btn, "Recargar lista de aplicaciones");
     header.pack_end(&refresh_btn);
 
     let export_btn = gtk4::Button::from_icon_name("document-save-symbolic");
     export_btn.set_tooltip_text(Some("Exportar lista de apps a bundle JSON"));
+    set_a11y_label(&export_btn, "Exportar aplicaciones a archivo JSON");
     header.pack_end(&export_btn);
 
     let scan_btn = gtk4::Button::from_icon_name("system-search-symbolic");
     scan_btn.set_tooltip_text(Some("Detectar y adoptar apps portables existentes"));
+    set_a11y_label(&scan_btn, "Detectar y adoptar aplicaciones existentes");
     header.pack_end(&scan_btn);
 
     toolbar_view.add_top_bar(&header);
@@ -1335,7 +1363,6 @@ fn open_manager_window(app: &adw::Application) {
         });
     });
 
-    // Batch option 1: Select multiple archive/AppImage files directly
     {
         let app_bf = app.clone();
         let win_bf = win.clone();
@@ -1397,7 +1424,6 @@ fn open_manager_window(app: &adw::Application) {
         });
     }
 
-    // Batch option 2: Select an entire folder containing packages
     {
         let app_fd = app.clone();
         let win_fd = win.clone();
@@ -1446,7 +1472,6 @@ fn open_manager_window(app: &adw::Application) {
         });
     }
 
-    // Batch option 3: Import a .json or .txt bundle manifest
     {
         let app_imp = app.clone();
         let win_imp = win.clone();
@@ -1499,7 +1524,6 @@ fn open_manager_window(app: &adw::Application) {
         });
     }
 
-    // Batch option 4: Install directly from GitHub (owner/repo) or HTTPS URL
     {
         let app_rem = app.clone();
         let toast_rem = toast_overlay.clone();
@@ -1511,7 +1535,6 @@ fn open_manager_window(app: &adw::Application) {
         });
     }
 
-    // Scan & adopt existing portable apps
     {
         let app_sc = app.clone();
         let toast_sc = toast_overlay.clone();
@@ -1560,13 +1583,36 @@ fn populate_manager_list(
 ) {
     clear_box(list_box);
 
-    let apps: Vec<InstalledApp> = Registry::open_default()
-        .and_then(|r| r.list_apps())
-        .unwrap_or_default();
+    let apps_res = Registry::open_default().and_then(|r| r.list_apps());
+    let apps: Vec<InstalledApp> = match apps_res {
+        Ok(list) => list,
+        Err(err) => {
+            let err_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+            err_box.add_css_class("aether-error-card");
+            let err_title = gtk4::Label::new(Some("No se pudo abrir el registro SQLite"));
+            err_title.add_css_class("heading");
+            err_title.set_xalign(0.0);
+            let err_msg = gtk4::Label::new(Some(&err.to_string()));
+            err_msg.set_xalign(0.0);
+            err_msg.set_wrap(true);
+            let retry_btn = gtk4::Button::with_label("Reintentar");
+            retry_btn.set_halign(gtk4::Align::Start);
+            let rf_err = refresh_fn.clone();
+            retry_btn.connect_clicked(move |_| {
+                if let Some(f) = rf_err.borrow().as_ref() {
+                    f();
+                }
+            });
+            err_box.append(&err_title);
+            err_box.append(&err_msg);
+            err_box.append(&retry_btn);
+            list_box.append(&err_box);
+            return;
+        }
+    };
 
     if apps.is_empty() {
         let scan_cta = gtk4::Button::with_label("Detectar apps instaladas");
-        scan_cta.add_css_class("pill");
         scan_cta.add_css_class("suggested-action");
         scan_cta.set_halign(gtk4::Align::Center);
         let app_s = gtk_app.clone();
@@ -1660,32 +1706,40 @@ fn populate_manager_list(
             btns.append(&rb_btn);
         }
 
-        // Link / edit GitHub repository (owner/repo) popover
         {
+            let link_tip = app
+                .github_repo
+                .as_deref()
+                .map(|r| format!("GitHub: {r}"))
+                .unwrap_or_else(|| "Vincular repositorio GitHub (owner/repo)".to_string());
             let link_btn = gtk4::MenuButton::builder()
                 .icon_name("insert-link-symbolic")
-                .tooltip_text(
-                    app.github_repo
-                        .as_deref()
-                        .map(|r| format!("GitHub: {r}"))
-                        .unwrap_or_else(|| "Vincular repositorio GitHub (owner/repo)".to_string()),
-                )
+                .tooltip_text(&link_tip)
                 .build();
+            set_a11y_label(&link_btn, &link_tip);
             let link_pop = gtk4::Popover::new();
+            let lp_outer = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+            lp_outer.set_margin_top(8);
+            lp_outer.set_margin_bottom(8);
+            lp_outer.set_margin_start(8);
+            lp_outer.set_margin_end(8);
+            let lp_lbl = gtk4::Label::new(Some("Repositorio GitHub (owner/repo)"));
+            lp_lbl.set_xalign(0.0);
+            lp_lbl.add_css_class("field-label");
             let lp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            lp_box.set_margin_top(6);
-            lp_box.set_margin_bottom(6);
-            lp_box.set_margin_start(6);
-            lp_box.set_margin_end(6);
             let repo_entry = gtk4::Entry::builder()
                 .placeholder_text("owner/repo")
                 .width_chars(22)
                 .build();
+            lp_lbl.set_mnemonic_widget(Some(&repo_entry));
+            set_a11y_label(&repo_entry, "Repositorio GitHub en formato owner/repo");
             if let Some(r) = &app.github_repo {
                 repo_entry.set_text(r);
             }
             let save_repo_btn = gtk4::Button::with_label("Guardar");
             save_repo_btn.add_css_class("suggested-action");
+            let save_enter = save_repo_btn.clone();
+            repo_entry.connect_activate(move |_| save_enter.emit_clicked());
             let slug_r = app.slug.clone();
             let toast_r = toast_overlay.clone();
             let rf_r = refresh_fn.clone();
@@ -1709,7 +1763,9 @@ fn populate_manager_list(
             });
             lp_box.append(&repo_entry);
             lp_box.append(&save_repo_btn);
-            link_pop.set_child(Some(&lp_box));
+            lp_outer.append(&lp_lbl);
+            lp_outer.append(&lp_box);
+            link_pop.set_child(Some(&lp_outer));
             link_btn.set_popover(Some(&link_pop));
             btns.append(&link_btn);
         }
@@ -1717,6 +1773,7 @@ fn populate_manager_list(
         if app.github_repo.is_some() {
             let upd_btn = gtk4::Button::from_icon_name("software-update-available-symbolic");
             upd_btn.set_tooltip_text(Some("Buscar actualización en GitHub"));
+            set_a11y_label(&upd_btn, "Buscar actualización en GitHub");
             let app_clone = app.clone();
             let toast_u = toast_overlay.clone();
             let gtk_app_u = gtk_app.clone();
@@ -1791,6 +1848,7 @@ fn populate_manager_list(
 
         let rm_btn = gtk4::Button::from_icon_name("user-trash-symbolic");
         rm_btn.set_tooltip_text(Some("Desinstalar"));
+        set_a11y_label(&rm_btn, &format!("Desinstalar {}", app.title));
         rm_btn.add_css_class("destructive-action");
         let slug_rm = app.slug.clone();
         let title_rm = app.title.clone();
