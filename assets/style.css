@@ -76,3 +76,9 @@ window.aether-window .mono-path {
   font-size: 11.5px;
   color: rgba(245, 245, 247, 0.60);
 }
+
+window.aether-window .drop-hover {
+  border: 2px dashed #c5f015;
+  border-radius: 14px;
+  background-color: rgba(197, 240, 21, 0.06);
+}

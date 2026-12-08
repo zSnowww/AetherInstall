@@ -1,7 +1,7 @@
 use crate::db::Registry;
 use crate::error::{AetherError, Result};
-use crate::github::resolve_latest_github_asset;
-use crate::inspector::inspect_package;
+use crate::github::{resolve_latest_github_asset, verify_remote_sha256};
+use crate::inspector::{compute_file_sha256, inspect_package};
 use crate::installer::install_or_update;
 use crate::model::{ArchiveFormat, VersionRelation};
 use crate::xdg;
@@ -253,7 +253,7 @@ fn expand_path(raw: &str, base_dir: Option<&Path>) -> PathBuf {
     }
 }
 
-fn download_to_cache(url: &str, filename_hint: Option<&str>) -> Result<PathBuf> {
+pub fn download_to_cache(url: &str, filename_hint: Option<&str>) -> Result<PathBuf> {
     let dl_dir = xdg::state_dir().join("downloads");
     fs::create_dir_all(&dl_dir)?;
 
@@ -292,6 +292,55 @@ fn download_to_cache(url: &str, filename_hint: Option<&str>) -> Result<PathBuf> 
     let mut out = File::create(&dest)?;
     io::copy(&mut reader, &mut out)?;
     Ok(dest)
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadedRemote {
+    pub local_path: PathBuf,
+    pub github_repo: Option<String>,
+    pub sha256_verified: bool,
+}
+
+/// Download a package from either `github:owner/repo` / `owner/repo` or a direct `https://` URL.
+/// Verifies SHA-256 automatically when the GitHub release includes a `SHA256SUMS` / `.sha256` asset.
+pub fn download_from_remote(source: &str) -> Result<DownloadedRemote> {
+    let trimmed = source.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let local_path = download_to_cache(trimmed, None)?;
+        return Ok(DownloadedRemote {
+            local_path,
+            github_repo: None,
+            sha256_verified: false,
+        });
+    }
+
+    let repo = trimmed
+        .strip_prefix("github:")
+        .or_else(|| trimmed.strip_prefix("https://github.com/"))
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+
+    let asset = resolve_latest_github_asset(repo)?;
+    let local_path = download_to_cache(&asset.asset_url, Some(&asset.asset_name))?;
+
+    let mut sha256_verified = false;
+    if let Some(csum_url) = &asset.checksum_url {
+        let actual = compute_file_sha256(&local_path)?;
+        match verify_remote_sha256(csum_url, &asset.asset_name, &actual) {
+            Ok(Some(true)) => sha256_verified = true,
+            Ok(_) => {}
+            Err(e) => {
+                let _ = fs::remove_file(&local_path);
+                return Err(e);
+            }
+        }
+    }
+
+    Ok(DownloadedRemote {
+        local_path,
+        github_repo: Some(repo.to_string()),
+        sha256_verified,
+    })
 }
 
 /// Execute a batch install from a `BundleManifest`, continuing cleanly even if individual items fail.

@@ -8,6 +8,7 @@ use crate::version::{
 use crate::xdg;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Component, Path};
@@ -222,6 +223,27 @@ fn scan_zip_file(path: &Path, acc: &mut ScanAccumulator) -> Result<()> {
     Ok(())
 }
 
+pub fn compute_file_sha256(path: &Path) -> Result<String> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Ok(hex)
+}
+
 /// Inspect a `.tar.*`, `.zip`, or `.AppImage` package in a single decompression pass.
 pub fn inspect_package(path: &Path, registry: Option<&Registry>) -> Result<PackageInspection> {
     if !path.is_file() {
@@ -240,6 +262,7 @@ pub fn inspect_package(path: &Path, registry: Option<&Registry>) -> Result<Packa
     let slug = make_slug(&base);
     let title = pretty_name(&base);
     let size_bytes = std::fs::metadata(&abs_path)?.len();
+    let sha256 = compute_file_sha256(&abs_path)?;
 
     if format == ArchiveFormat::AppImage {
         let new_version = parse_semver_str(&base);
@@ -258,6 +281,7 @@ pub fn inspect_package(path: &Path, registry: Option<&Registry>) -> Result<Packa
             title,
             slug: slug.clone(),
             size_bytes,
+            sha256,
             entry_count: 1,
             exec_hint: filename,
             installed: exist_dir.is_some(),
@@ -354,6 +378,7 @@ pub fn inspect_package(path: &Path, registry: Option<&Registry>) -> Result<Packa
         title,
         slug: slug.clone(),
         size_bytes,
+        sha256,
         entry_count: acc.entry_count,
         exec_hint,
         installed: exist_dir.is_some(),

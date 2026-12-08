@@ -1,7 +1,8 @@
 use aether_core::{
-    BatchOutcomeKind, PackageKind, Registry, VersionRelation, bundle_from_paths,
-    check_github_update, export_bundle, extract_here, human_size, inspect_package,
-    install_or_update, load_bundle, rollback_app, run_batch_install, uninstall_app, xdg,
+    BatchOutcomeKind, PackageKind, Registry, VersionRelation, adopt_discovered_app,
+    bundle_from_paths, check_github_update, download_from_remote, export_bundle, extract_here,
+    human_size, inspect_package, install_or_update, load_bundle, rollback_app, run_batch_install,
+    scan_existing_apps, uninstall_app, xdg,
 };
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -53,6 +54,16 @@ enum Commands {
     },
     /// Export currently registered apps to a portable JSON bundle manifest
     Export { output: PathBuf },
+    /// Download and install directly from GitHub (`owner/repo`) or an HTTPS URL (verifies SHA-256 if published)
+    InstallRemote { source: String },
+    /// Scan ~/.local/share/applications for existing portable apps and optionally adopt them into SQLite
+    Scan {
+        /// Adopt all discovered apps into AetherInstall's registry automatically
+        #[arg(long)]
+        adopt: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Safely extract an archive into a sibling directory (with path-traversal protection)
     Extract { path: PathBuf },
     /// List installed applications registered in SQLite
@@ -110,6 +121,7 @@ fn run() -> aether_core::Result<()> {
                     human_size(info.size_bytes),
                     info.entry_count
                 );
+                println!("SHA-256:     {}", info.sha256);
                 if !info.exec_hint.is_empty() {
                     println!("Ejecutable:  {}", info.exec_hint);
                 }
@@ -189,6 +201,68 @@ fn run() -> aether_core::Result<()> {
                 manifest.packages.len(),
                 output.display()
             );
+        }
+        Commands::InstallRemote { source } => {
+            eprintln!("Descargando desde {source}…");
+            let dl = download_from_remote(&source)?;
+            if dl.sha256_verified {
+                eprintln!("✓ SHA-256 verificado contra SHA256SUMS del release");
+            }
+            let info = inspect_package(&dl.local_path, Some(&registry))?;
+            let res = install_or_update(&info, &registry, &mut |pct, msg| {
+                eprintln!("[{:3.0}%] {msg}", pct * 100.0);
+            })?;
+            if let Some(repo) = dl.github_repo {
+                let _ = registry.set_github_repo(&res.app.slug, Some(&repo));
+            }
+            println!(
+                "✓ {} v{} instalado en {}",
+                res.app.title,
+                res.app.version,
+                res.app.install_dir.display()
+            );
+        }
+        Commands::Scan { adopt, json } => {
+            let found = scan_existing_apps(&registry)?;
+            if adopt {
+                let mut adopted = Vec::new();
+                for cand in &found {
+                    adopted.push(adopt_discovered_app(cand, &registry)?);
+                }
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&adopted)?);
+                } else {
+                    println!(
+                        "✓ Adoptadas {} aplicaciones en AetherInstall:",
+                        adopted.len()
+                    );
+                    for a in adopted {
+                        println!(
+                            "  - {} v{} ({})",
+                            a.title,
+                            a.version,
+                            a.install_dir.display()
+                        );
+                    }
+                }
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&found)?);
+            } else if found.is_empty() {
+                println!("No se encontraron aplicaciones portables sin registrar.");
+            } else {
+                println!("Aplicaciones portables detectadas ({}):", found.len());
+                for c in found {
+                    println!(
+                        "  {:<24} v{:<12} {}",
+                        c.slug,
+                        c.version,
+                        c.install_dir.display()
+                    );
+                }
+                println!(
+                    "\nUsa `aether-install-cli scan --adopt` para adoptarlas en el registro SQLite."
+                );
+            }
         }
         Commands::Extract { path } => {
             let info = inspect_package(&path, Some(&registry))?;

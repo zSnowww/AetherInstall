@@ -1,8 +1,9 @@
 use aether_core::{
-    BatchOutcomeKind, BatchProgress, BatchSummary, BundleManifest, InstalledApp, PackageInspection,
-    PackageKind, Registry, VersionRelation, bundle_from_paths, check_github_update, export_bundle,
-    extract_here, human_size, inspect_package, install_or_update, load_bundle, rollback_app,
-    run_batch_install, uninstall_app,
+    BatchOutcomeKind, BatchProgress, BatchSummary, BundleManifest, DiscoveredApp, DownloadedRemote,
+    InstalledApp, PackageInspection, PackageKind, Registry, VersionRelation, adopt_discovered_app,
+    bundle_from_paths, check_github_update, download_from_remote, export_bundle, extract_here,
+    human_size, inspect_package, install_or_update, load_bundle, rollback_app, run_batch_install,
+    scan_existing_apps, uninstall_app,
 };
 use gtk4::gdk;
 use gtk4::gio;
@@ -321,6 +322,11 @@ fn render_inspection(
         lines.push(
             "No contiene aplicación ejecutable. Puedes extraerlo de forma segura aquí.".to_string(),
         );
+    }
+
+    if !info.sha256.is_empty() {
+        let short_sha: String = info.sha256.chars().take(16).collect();
+        lines.push(format!("SHA-256: {short_sha}…"));
     }
 
     if !info.security_warnings.is_empty() {
@@ -787,6 +793,286 @@ fn open_batch_window(
     win.present();
 }
 
+fn open_scan_adopt_dialog(
+    app: &adw::Application,
+    toast_overlay: &adw::ToastOverlay,
+    on_complete: RefreshCallback,
+) {
+    let candidates: Vec<DiscoveredApp> =
+        match Registry::open_default().and_then(|r| scan_existing_apps(&r)) {
+            Ok(list) => list,
+            Err(e) => {
+                toast_overlay.add_toast(adw::Toast::new(&format!("Error al escanear: {e}")));
+                return;
+            }
+        };
+
+    if candidates.is_empty() {
+        toast_overlay.add_toast(adw::Toast::new(
+            "No se encontraron nuevas aplicaciones portables en ~/.local/share",
+        ));
+        return;
+    }
+
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Adoptar apps existentes")
+        .default_width(560)
+        .default_height(420)
+        .build();
+    win.add_css_class("aether-window");
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some("Detectar apps existentes"))));
+    toolbar_view.add_top_bar(&header);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    body.set_margin_top(16);
+    body.set_margin_bottom(18);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+
+    let intro = gtk4::Label::new(Some(&format!(
+        "Se encontraron {} aplicación(es) portable(s) en tu equipo. Elige cuáles registrar en AetherInstall (no mueve ni modifica sus archivos):",
+        candidates.len()
+    )));
+    intro.set_xalign(0.0);
+    intro.set_wrap(true);
+    intro.add_css_class("dim-meta");
+    body.append(&intro);
+
+    let scroll = gtk4::ScrolledWindow::new();
+    scroll.set_vexpand(true);
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+
+    let mut checks: Vec<(gtk4::CheckButton, DiscoveredApp)> = Vec::new();
+    for cand in candidates {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("aether-app-row");
+
+        let chk = gtk4::CheckButton::new();
+        chk.set_active(true);
+        row.append(&chk);
+
+        let icon = if Path::new(&cand.icon_path).is_file() {
+            gtk4::Image::from_file(&cand.icon_path)
+        } else {
+            gtk4::Image::from_icon_name(&cand.icon_path)
+        };
+        icon.set_pixel_size(32);
+        row.append(&icon);
+
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.set_hexpand(true);
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let lbl = gtk4::Label::new(Some(&cand.title));
+        lbl.add_css_class("heading");
+        lbl.set_xalign(0.0);
+        top.append(&lbl);
+        top.append(&badge_label(&format!("v{}", cand.version), "badge-new"));
+        col.append(&top);
+
+        let plbl = gtk4::Label::new(Some(&cand.install_dir.display().to_string()));
+        plbl.set_xalign(0.0);
+        plbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        plbl.add_css_class("mono-path");
+        col.append(&plbl);
+        row.append(&col);
+
+        list_box.append(&row);
+        checks.push((chk, cand));
+    }
+
+    scroll.set_child(Some(&list_box));
+    body.append(&scroll);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    actions.set_halign(gtk4::Align::End);
+
+    let cancel_btn = gtk4::Button::with_label("Cancelar");
+    let wc = win.clone();
+    cancel_btn.connect_clicked(move |_| wc.close());
+    actions.append(&cancel_btn);
+
+    let adopt_btn = gtk4::Button::with_label("Adoptar seleccionadas");
+    adopt_btn.add_css_class("suggested-action");
+    let win_a = win.clone();
+    let toast_a = toast_overlay.clone();
+    adopt_btn.connect_clicked(move |_| {
+        let mut count = 0usize;
+        if let Ok(reg) = Registry::open_default() {
+            for (chk, cand) in &checks {
+                if chk.is_active() && adopt_discovered_app(cand, &reg).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        toast_a.add_toast(adw::Toast::new(&format!(
+            "{count} aplicación(es) adoptada(s) en AetherInstall"
+        )));
+        if let Some(f) = on_complete.borrow().as_ref() {
+            f();
+        }
+        win_a.close();
+    });
+    actions.append(&adopt_btn);
+    body.append(&actions);
+
+    toolbar_view.set_content(Some(&body));
+    win.set_content(Some(&toolbar_view));
+    win.present();
+}
+
+fn open_remote_install_dialog(
+    app: &adw::Application,
+    toast_overlay: &adw::ToastOverlay,
+    prefill: Option<&str>,
+    on_complete: Option<RefreshCallback>,
+) {
+    let win = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("Instalar desde GitHub o URL")
+        .default_width(500)
+        .default_height(250)
+        .resizable(false)
+        .build();
+    win.add_css_class("aether-window");
+
+    let toolbar_view = adw::ToolbarView::new();
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&gtk4::Label::new(Some("Desde GitHub / URL"))));
+    toolbar_view.add_top_bar(&header);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    body.set_margin_top(18);
+    body.set_margin_bottom(20);
+    body.set_margin_start(22);
+    body.set_margin_end(22);
+
+    let hint = gtk4::Label::new(Some(
+        "Introduce un repositorio GitHub (owner/repo) o una URL directa a un .tar.*, .zip o .AppImage. Si el release incluye SHA256SUMS, se verifica automáticamente.",
+    ));
+    hint.set_xalign(0.0);
+    hint.set_wrap(true);
+    hint.add_css_class("dim-meta");
+    body.append(&hint);
+
+    let entry = gtk4::Entry::builder()
+        .placeholder_text("ej. BurntSushi/ripgrep  o  https://.../app-linux-x86_64.tar.gz")
+        .build();
+    if let Some(p) = prefill {
+        entry.set_text(p);
+    }
+    body.append(&entry);
+
+    let progress = gtk4::ProgressBar::new();
+    progress.set_visible(false);
+    body.append(&progress);
+
+    let status_lbl = gtk4::Label::new(None);
+    status_lbl.set_xalign(0.0);
+    status_lbl.set_wrap(true);
+    status_lbl.add_css_class("dim-meta");
+    status_lbl.set_visible(false);
+    body.append(&status_lbl);
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+    body.append(&spacer);
+
+    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    actions.set_halign(gtk4::Align::End);
+
+    let cancel_btn = gtk4::Button::with_label("Cancelar");
+    let wc = win.clone();
+    cancel_btn.connect_clicked(move |_| wc.close());
+    actions.append(&cancel_btn);
+
+    let dl_btn = gtk4::Button::with_label("Descargar e instalar");
+    dl_btn.add_css_class("suggested-action");
+    actions.append(&dl_btn);
+    body.append(&actions);
+
+    toolbar_view.set_content(Some(&body));
+    win.set_content(Some(&toolbar_view));
+
+    let app_d = app.clone();
+    let win_d = win.clone();
+    let entry_d = entry.clone();
+    let prog_d = progress.clone();
+    let stat_d = status_lbl.clone();
+    let act_d = actions.clone();
+    let toast_d = toast_overlay.clone();
+
+    dl_btn.connect_clicked(move |_| {
+        let src = entry_d.text().trim().to_string();
+        if src.is_empty() {
+            return;
+        }
+        act_d.set_sensitive(false);
+        entry_d.set_sensitive(false);
+        prog_d.set_visible(true);
+        prog_d.pulse();
+        stat_d.set_visible(true);
+        stat_d.set_text("Resolviendo release y descargando paquete…");
+
+        let (tx, rx) = mpsc::channel::<Result<DownloadedRemote, String>>();
+        thread::spawn(move || {
+            let _ = tx.send(download_from_remote(&src).map_err(|e| e.to_string()));
+        });
+
+        let app_c = app_d.clone();
+        let win_c = win_d.clone();
+        let entry_c = entry_d.clone();
+        let prog_c = prog_d.clone();
+        let stat_c = stat_d.clone();
+        let act_c = act_d.clone();
+        let toast_c = toast_d.clone();
+        let rf_c = on_complete.clone();
+
+        glib::timeout_add_local(Duration::from_millis(80), move || match rx.try_recv() {
+            Ok(Ok(dl)) => {
+                if let Some(repo) = dl.github_repo.clone() {
+                    // Pre-record repo link after install if app is already registered
+                    if let Ok(reg) = Registry::open_default()
+                        && let Ok(info) = inspect_package(&dl.local_path, Some(&reg))
+                    {
+                        let _ = reg.set_github_repo(&info.slug, Some(&repo));
+                    }
+                }
+                if dl.sha256_verified {
+                    toast_c.add_toast(adw::Toast::new(
+                        "✓ SHA-256 verificado contra GitHub Releases",
+                    ));
+                }
+                if let Some(rf) = rf_c.as_ref()
+                    && let Some(f) = rf.borrow().as_ref()
+                {
+                    f();
+                }
+                win_c.close();
+                open_installer_window(&app_c, dl.local_path);
+                glib::ControlFlow::Break
+            }
+            Ok(Err(err)) => {
+                prog_c.set_visible(false);
+                stat_c.set_text(&format!("Error: {err}"));
+                act_c.set_sensitive(true);
+                entry_c.set_sensitive(true);
+                glib::ControlFlow::Break
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                prog_c.pulse();
+                glib::ControlFlow::Continue
+            }
+            Err(mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        });
+    });
+
+    win.present();
+}
+
 fn open_manager_window(app: &adw::Application) {
     let win = adw::ApplicationWindow::builder()
         .application(app)
@@ -831,9 +1117,14 @@ fn open_manager_window(app: &adw::Application) {
     batch_manifest_btn.add_css_class("flat");
     batch_manifest_btn.set_halign(gtk4::Align::Fill);
 
+    let batch_remote_btn = gtk4::Button::with_label("Desde GitHub / URL…");
+    batch_remote_btn.add_css_class("flat");
+    batch_remote_btn.set_halign(gtk4::Align::Fill);
+
     pop_box.append(&batch_files_btn);
     pop_box.append(&batch_folder_btn);
     pop_box.append(&batch_manifest_btn);
+    pop_box.append(&batch_remote_btn);
     import_popover.set_child(Some(&pop_box));
     import_btn.set_popover(Some(&import_popover));
     header.pack_start(&import_btn);
@@ -845,6 +1136,10 @@ fn open_manager_window(app: &adw::Application) {
     let export_btn = gtk4::Button::from_icon_name("document-save-symbolic");
     export_btn.set_tooltip_text(Some("Exportar lista de apps a bundle JSON"));
     header.pack_end(&export_btn);
+
+    let scan_btn = gtk4::Button::from_icon_name("system-search-symbolic");
+    scan_btn.set_tooltip_text(Some("Detectar y adoptar apps portables existentes"));
+    header.pack_end(&scan_btn);
 
     toolbar_view.add_top_bar(&header);
 
@@ -865,12 +1160,110 @@ fn open_manager_window(app: &adw::Application) {
 
     let refresh_fn: RefreshCallback = Rc::new(RefCell::new(None));
     let refresh_fn_inner = refresh_fn.clone();
+    let app_mgr = app.clone();
     let list_c = list_box.clone();
     let toast_c = toast_overlay.clone();
 
     *refresh_fn.borrow_mut() = Some(Box::new(move || {
-        populate_manager_list(&list_c, &toast_c, &refresh_fn_inner);
+        populate_manager_list(&app_mgr, &list_c, &toast_c, &refresh_fn_inner);
     }));
+
+    // Drag & Drop support directly onto the Manager window (1 file, multiple files, folder, or manifest)
+    {
+        let drop_target =
+            gtk4::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let scroll_enter = scroll.clone();
+        drop_target.connect_enter(move |_, _, _| {
+            scroll_enter.add_css_class("drop-hover");
+            gdk::DragAction::COPY
+        });
+        let scroll_leave = scroll.clone();
+        drop_target.connect_leave(move |_| {
+            scroll_leave.remove_css_class("drop-hover");
+        });
+        let scroll_drop = scroll.clone();
+        let app_drop = app.clone();
+        let toast_drop = toast_overlay.clone();
+        let rf_drop = refresh_fn.clone();
+        drop_target.connect_drop(move |_, value, _, _| {
+            scroll_drop.remove_css_class("drop-hover");
+            let Ok(file_list) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let paths: Vec<PathBuf> = file_list
+                .files()
+                .into_iter()
+                .filter_map(|f| f.path())
+                .collect();
+            if paths.is_empty() {
+                return false;
+            }
+            if paths.len() == 1 {
+                let p = &paths[0];
+                if p.is_dir() {
+                    match bundle_from_paths(std::slice::from_ref(p)) {
+                        Ok(m) if !m.packages.is_empty() => {
+                            let label = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.display().to_string());
+                            open_batch_window(
+                                &app_drop,
+                                m,
+                                Some(p.clone()),
+                                format!("Carpeta: {label}"),
+                                Some(rf_drop.clone()),
+                            );
+                        }
+                        _ => {
+                            toast_drop.add_toast(adw::Toast::new(
+                                "No se encontraron paquetes en esa carpeta",
+                            ));
+                        }
+                    }
+                    return true;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_lowercase)
+                    .unwrap_or_default();
+                if ext == "json" || ext == "txt" {
+                    match load_bundle(p) {
+                        Ok(m) => {
+                            let base_dir = p.parent().map(Path::to_path_buf);
+                            let label = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.display().to_string());
+                            open_batch_window(&app_drop, m, base_dir, label, Some(rf_drop.clone()));
+                        }
+                        Err(e) => {
+                            toast_drop.add_toast(adw::Toast::new(&format!(
+                                "Error al leer manifiesto: {e}"
+                            )));
+                        }
+                    }
+                    return true;
+                }
+                open_installer_window(&app_drop, p.clone());
+                return true;
+            }
+
+            if let Ok(m) = bundle_from_paths(&paths) {
+                open_batch_window(
+                    &app_drop,
+                    m,
+                    None,
+                    format!("{} paquetes arrastrados", paths.len()),
+                    Some(rf_drop.clone()),
+                );
+                return true;
+            }
+            false
+        });
+        scroll.add_controller(drop_target);
+    }
 
     if let Some(f) = refresh_fn.borrow().as_ref() {
         f();
@@ -1106,6 +1499,28 @@ fn open_manager_window(app: &adw::Application) {
         });
     }
 
+    // Batch option 4: Install directly from GitHub (owner/repo) or HTTPS URL
+    {
+        let app_rem = app.clone();
+        let toast_rem = toast_overlay.clone();
+        let rf_rem = refresh_fn.clone();
+        let pop_rem = import_popover.clone();
+        batch_remote_btn.connect_clicked(move |_| {
+            pop_rem.popdown();
+            open_remote_install_dialog(&app_rem, &toast_rem, None, Some(rf_rem.clone()));
+        });
+    }
+
+    // Scan & adopt existing portable apps
+    {
+        let app_sc = app.clone();
+        let toast_sc = toast_overlay.clone();
+        let rf_sc = refresh_fn.clone();
+        scan_btn.connect_clicked(move |_| {
+            open_scan_adopt_dialog(&app_sc, &toast_sc, rf_sc.clone());
+        });
+    }
+
     let win_exp = win.clone();
     let toast_exp = toast_overlay.clone();
     export_btn.connect_clicked(move |_| {
@@ -1138,6 +1553,7 @@ fn open_manager_window(app: &adw::Application) {
 }
 
 fn populate_manager_list(
+    gtk_app: &adw::Application,
     list_box: &gtk4::Box,
     toast_overlay: &adw::ToastOverlay,
     refresh_fn: &RefreshCallback,
@@ -1149,13 +1565,25 @@ fn populate_manager_list(
         .unwrap_or_default();
 
     if apps.is_empty() {
+        let scan_cta = gtk4::Button::with_label("Detectar apps instaladas");
+        scan_cta.add_css_class("pill");
+        scan_cta.add_css_class("suggested-action");
+        scan_cta.set_halign(gtk4::Align::Center);
+        let app_s = gtk_app.clone();
+        let toast_s = toast_overlay.clone();
+        let rf_s = refresh_fn.clone();
+        scan_cta.connect_clicked(move |_| {
+            open_scan_adopt_dialog(&app_s, &toast_s, rf_s.clone());
+        });
+
         let status = adw::StatusPage::builder()
             .icon_name("com.aether.AetherInstall")
-            .title("Sin aplicaciones instaladas")
+            .title("Sin aplicaciones registradas")
             .description(
-                "Haz doble clic en cualquier .tar.gz, .tar.xz, .zip o .AppImage,\n\
-                 pulsa «Instalar…» para elegir varios paquetes, o «Importar lote…» para cargar un manifiesto.",
+                "Arrastra aquí paquetes .tar.gz, .zip o .AppImage, usa «Importar lote»\n\
+                 o detecta las apps portables que ya tienes instaladas.",
             )
+            .child(&scan_cta)
             .build();
         status.set_vexpand(true);
         list_box.append(&status);
@@ -1232,37 +1660,125 @@ fn populate_manager_list(
             btns.append(&rb_btn);
         }
 
+        // Link / edit GitHub repository (owner/repo) popover
+        {
+            let link_btn = gtk4::MenuButton::builder()
+                .icon_name("insert-link-symbolic")
+                .tooltip_text(
+                    app.github_repo
+                        .as_deref()
+                        .map(|r| format!("GitHub: {r}"))
+                        .unwrap_or_else(|| "Vincular repositorio GitHub (owner/repo)".to_string()),
+                )
+                .build();
+            let link_pop = gtk4::Popover::new();
+            let lp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            lp_box.set_margin_top(6);
+            lp_box.set_margin_bottom(6);
+            lp_box.set_margin_start(6);
+            lp_box.set_margin_end(6);
+            let repo_entry = gtk4::Entry::builder()
+                .placeholder_text("owner/repo")
+                .width_chars(22)
+                .build();
+            if let Some(r) = &app.github_repo {
+                repo_entry.set_text(r);
+            }
+            let save_repo_btn = gtk4::Button::with_label("Guardar");
+            save_repo_btn.add_css_class("suggested-action");
+            let slug_r = app.slug.clone();
+            let toast_r = toast_overlay.clone();
+            let rf_r = refresh_fn.clone();
+            let pop_r = link_pop.clone();
+            let entry_r = repo_entry.clone();
+            save_repo_btn.connect_clicked(move |_| {
+                let val = entry_r.text().trim().to_string();
+                let opt = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.as_str())
+                };
+                if let Ok(reg) = Registry::open_default() {
+                    let _ = reg.set_github_repo(&slug_r, opt);
+                }
+                pop_r.popdown();
+                toast_r.add_toast(adw::Toast::new("Repositorio GitHub actualizado"));
+                if let Some(f) = rf_r.borrow().as_ref() {
+                    f();
+                }
+            });
+            lp_box.append(&repo_entry);
+            lp_box.append(&save_repo_btn);
+            link_pop.set_child(Some(&lp_box));
+            link_btn.set_popover(Some(&link_pop));
+            btns.append(&link_btn);
+        }
+
         if app.github_repo.is_some() {
             let upd_btn = gtk4::Button::from_icon_name("software-update-available-symbolic");
             upd_btn.set_tooltip_text(Some("Buscar actualización en GitHub"));
             let app_clone = app.clone();
             let toast_u = toast_overlay.clone();
-            upd_btn.connect_clicked(move |_| {
+            let gtk_app_u = gtk_app.clone();
+            let btns_u = btns.clone();
+            let rf_u = refresh_fn.clone();
+            upd_btn.connect_clicked(move |btn| {
+                btn.set_sensitive(false);
                 let (tx, rx) = mpsc::channel();
                 let a = app_clone.clone();
                 thread::spawn(move || {
                     let _ = tx.send(check_github_update(&a).map_err(|e| e.to_string()));
                 });
                 let tc = toast_u.clone();
+                let ga = gtk_app_u.clone();
+                let bc = btns_u.clone();
+                let rf_c = rf_u.clone();
+                let btn_c = btn.clone();
                 glib::timeout_add_local(Duration::from_millis(60), move || match rx.try_recv() {
                     Ok(Ok(res)) => {
-                        let msg = match res.relation {
-                            VersionRelation::Update => format!(
-                                "Nueva versión disponible para {}: v{}",
-                                res.slug, res.latest_version
-                            ),
+                        btn_c.set_sensitive(true);
+                        match res.relation {
+                            VersionRelation::Update => {
+                                tc.add_toast(adw::Toast::new(&format!(
+                                    "Nueva versión disponible para {}: v{}",
+                                    res.slug, res.latest_version
+                                )));
+                                let now_btn = gtk4::Button::with_label(&format!(
+                                    "Actualizar v{}",
+                                    res.latest_version
+                                ));
+                                now_btn.add_css_class("suggested-action");
+                                let repo_str = res.github_repo.clone();
+                                let ga2 = ga.clone();
+                                let tc2 = tc.clone();
+                                let rf2 = rf_c.clone();
+                                now_btn.connect_clicked(move |_| {
+                                    open_remote_install_dialog(
+                                        &ga2,
+                                        &tc2,
+                                        Some(&repo_str),
+                                        Some(rf2.clone()),
+                                    );
+                                });
+                                bc.prepend(&now_btn);
+                            }
                             VersionRelation::Same => {
-                                format!(
+                                tc.add_toast(adw::Toast::new(&format!(
                                     "{} ya está en la última versión (v{})",
                                     res.slug, res.latest_version
-                                )
+                                )));
                             }
-                            _ => format!("{}: v{} en GitHub", res.slug, res.latest_version),
-                        };
-                        tc.add_toast(adw::Toast::new(&msg));
+                            _ => {
+                                tc.add_toast(adw::Toast::new(&format!(
+                                    "{}: v{} en GitHub",
+                                    res.slug, res.latest_version
+                                )));
+                            }
+                        }
                         glib::ControlFlow::Break
                     }
                     Ok(Err(e)) => {
+                        btn_c.set_sensitive(true);
                         tc.add_toast(adw::Toast::new(&format!("GitHub: {e}")));
                         glib::ControlFlow::Break
                     }

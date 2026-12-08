@@ -16,7 +16,10 @@ Portable Linux archives aren't standardized installers — a `.tar.gz` might hol
 
 - **Single-pass streaming inspection** (`flate2/zlib-rs`, `xz2`, `zstd`, `bzip2`, `tar`, `zip`): detects executables, icons, build scripts, and version metadata (`product.json`, `package.json`, `VERSION`, filename SemVer) without decompressing large archives twice.
 - **Smart version comparison**: distinguishes **New install**, **Update (`v2.6.0 → v2.7.0`)**, **Same version (Reinstall)**, and **Downgrade** against both the SQLite registry and existing `~/.local/share` / `.desktop` installations.
-- **Safe extraction & path-traversal protection**: blocks zip-slip / tar-slip (`..`, absolute paths, escaping symlinks) before writing to disk.
+- **Safe extraction & SHA-256 verification**: blocks zip-slip / tar-slip (`..`, absolute paths, escaping symlinks) before writing to disk, computes SHA-256 on every package, and automatically verifies `SHA256SUMS` / `.sha256` assets on GitHub Releases.
+- **AppImage icon extraction**: extracts embedded `.DirIcon` / SVG / PNG icons from AppImages automatically for crisp desktop & launcher integration.
+- **Auto-discovery & adoption**: scans existing portable apps in `~/.local/share` and adopts them into the SQLite registry without moving their files.
+- **Drag & Drop + 1-click GitHub installs/updates**: drop packages, folders, or manifests straight onto the window, or install/update directly from `owner/repo` or HTTPS URLs.
 - **Atomic swap + automatic Rollback**: moves previous versions into timestamped snapshots (`~/.local/share/aether-install/snapshots/`) and keeps the last 3 versions for one-click rollback. Preserves customized `.desktop` entries (icons, flags) on update.
 - **SQLite registry & audit history**: tracks installed apps, snapshots, linked GitHub repos, and full action history in `~/.local/share/aether-install/registry.db`.
 - **GitHub Releases update checker**: link any app to `owner/repo` and check for newer Linux releases.
@@ -109,9 +112,14 @@ aether-install-cli snapshots my-app
 # Roll back to previous version
 aether-install-cli rollback my-app
 
-# Link a GitHub repository and check for newer releases
+# Link a GitHub repository, check updates, or install directly from GitHub/URL
 aether-install-cli set-repo my-app owner/repo
 aether-install-cli check-updates
+aether-install-cli install-remote BurntSushi/ripgrep
+
+# Discover & adopt already-installed portable apps into SQLite
+aether-install-cli scan
+aether-install-cli scan --adopt
 
 # Batch install multiple archives or an entire directory
 aether-install-cli batch-install ~/Downloads/App1.tar.gz ~/Downloads/App2.AppImage

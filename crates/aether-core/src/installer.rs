@@ -13,6 +13,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use walkdir::WalkDir;
 use xz2::read::XzDecoder;
 use zstd::stream::read::Decoder as ZstdDecoder;
@@ -292,6 +293,77 @@ fn find_best_icon(root_dir: &Path, slug: &str) -> String {
         .unwrap_or_else(|| "application-x-executable".to_string())
 }
 
+fn extract_appimage_icon(appimage_path: &Path, dest_dir: &Path, slug: &str) -> Option<String> {
+    let tmp = dest_dir.join(".aether-appimage-icon-tmp");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).ok()?;
+
+    // Extract .DirIcon (and fallback top-level icons) cleanly without running the app
+    for pattern in [".DirIcon", "*.svg", "*.png"] {
+        let _ = Command::new(appimage_path)
+            .args(["--appimage-extract", pattern])
+            .current_dir(&tmp)
+            .env("APPIMAGE_EXTRACT_AND_RUN", "0")
+            .output();
+
+        let sq = tmp.join("squashfs-root");
+        if !sq.is_dir() {
+            continue;
+        }
+
+        // Check .DirIcon first (may be symlink inside squashfs-root)
+        let dir_icon = sq.join(".DirIcon");
+        if dir_icon.exists() {
+            let resolved = fs::canonicalize(&dir_icon).unwrap_or(dir_icon);
+            if resolved.is_file() {
+                let ext = detect_image_ext(&resolved);
+                let target = dest_dir.join(format!("{slug}-icon.{ext}"));
+                if fs::copy(&resolved, &target).is_ok() {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Some(target.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        let found = find_best_icon(&sq, slug);
+        if found != "application-x-executable" {
+            let p = PathBuf::from(&found);
+            if p.is_file() {
+                let ext = detect_image_ext(&p);
+                let target = dest_dir.join(format!("{slug}-icon.{ext}"));
+                if fs::copy(&p, &target).is_ok() {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Some(target.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    None
+}
+
+fn detect_image_ext(path: &Path) -> &'static str {
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("svg") {
+            return "svg";
+        }
+        if ext.eq_ignore_ascii_case("png") {
+            return "png";
+        }
+    }
+    if let Ok(mut f) = File::open(path) {
+        let mut head = [0u8; 64];
+        if let Ok(n) = f.read(&mut head) {
+            let s = String::from_utf8_lossy(&head[..n]).to_lowercase();
+            if s.contains("<svg") || s.contains("<?xml") {
+                return "svg";
+            }
+        }
+    }
+    "png"
+}
+
 fn write_receipt(dest: &Path, info: &PackageInspection, version: &str) -> Result<()> {
     let receipt = serde_json::json!({
         "managed_by": "aether-install",
@@ -424,7 +496,12 @@ pub fn install_or_update(
     }
 
     write_receipt(&dest, info, &version_str)?;
-    let icon_path = find_best_icon(&dest, &info.slug);
+    let icon_path = if info.kind == PackageKind::AppImage {
+        extract_appimage_icon(&exec_path, &dest, &info.slug)
+            .unwrap_or_else(|| find_best_icon(&dest, &info.slug))
+    } else {
+        find_best_icon(&dest, &info.slug)
+    };
 
     progress(0.90, "Actualizando accesos directos y registro SQLite…");
     let bin_symlink = xdg::bin_dir().join(&info.slug);

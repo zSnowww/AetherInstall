@@ -82,6 +82,7 @@ pub struct PackageInspection {
     pub title: String,
     pub slug: String,
     pub size_bytes: u64,
+    pub sha256: String,
     pub entry_count: usize,
     pub exec_hint: String,
     pub installed: bool,
@@ -135,6 +136,17 @@ pub struct InstallResult {
     pub app: InstalledApp,
     pub snapshot_created: Option<RollbackSnapshot>,
     pub preserved_desktop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredApp {
+    pub slug: String,
+    pub title: String,
+    pub version: String,
+    pub install_dir: PathBuf,
+    pub exec_path: PathBuf,
+    pub desktop_path: PathBuf,
+    pub icon_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

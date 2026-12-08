@@ -62,6 +62,84 @@ pub struct ResolvedReleaseAsset {
     pub release_url: String,
     pub asset_name: String,
     pub asset_url: String,
+    pub checksum_url: Option<String>,
+}
+
+fn find_checksum_asset(assets: &[GitHubAsset], target_asset: &str) -> Option<String> {
+    let target_low = target_asset.to_lowercase();
+    let exact_sha = format!("{target_low}.sha256");
+    let exact_sha256sum = format!("{target_low}.sha256sum");
+    for a in assets {
+        let low = a.name.to_lowercase();
+        if low == exact_sha || low == exact_sha256sum {
+            return Some(a.browser_download_url.clone());
+        }
+    }
+    for a in assets {
+        let low = a.name.to_lowercase();
+        if low.contains("sha256")
+            && (low.contains("sum") || low.ends_with(".txt") || low == "sha256sums")
+        {
+            return Some(a.browser_download_url.clone());
+        }
+    }
+    None
+}
+
+/// Download a SHA256SUMS file and verify `actual_sha256` matches the entry for `asset_name`.
+/// Returns `Ok(Some(true))` if verified, `Ok(None)` if asset wasn't listed in the file,
+/// or `Err` if the digest mismatches!
+pub fn verify_remote_sha256(
+    checksum_url: &str,
+    asset_name: &str,
+    actual_sha256: &str,
+) -> Result<Option<bool>> {
+    let mut resp = ureq::get(checksum_url)
+        .header(
+            "User-Agent",
+            "AetherInstall/0.1.0 (+https://github.com/zSnowww/AetherInstall)",
+        )
+        .call()
+        .map_err(|e| AetherError::Network(e.to_string()))?;
+
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| AetherError::Network(e.to_string()))?;
+
+    let target_low = asset_name.to_lowercase();
+    let actual_low = actual_sha256.to_lowercase();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let is_hex64 = first.len() == 64 && first.chars().all(|c| c.is_ascii_hexdigit());
+        if !is_hex64 {
+            continue;
+        }
+        let rest = parts
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('*')
+            .to_lowercase();
+        // Either single-file .sha256 (only hash) or SHA256SUMS listing matching filename
+        if rest.is_empty() || rest == target_low || rest.ends_with(&format!("/{target_low}")) {
+            if first.to_lowercase() == actual_low {
+                return Ok(Some(true));
+            } else {
+                return Err(AetherError::Other(format!(
+                    "SHA-256 inválido para {asset_name}: esperado {first}, obtenido {actual_low}"
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Fetch the latest GitHub release for `owner/repo` and pick the best Linux asset.
@@ -91,7 +169,7 @@ pub fn resolve_latest_github_asset(repo: &str) -> Result<ResolvedReleaseAsset> {
 
     let best = release
         .assets
-        .into_iter()
+        .iter()
         .map(|a| (score_linux_asset(&a.name), a))
         .filter(|(score, _)| *score > 0)
         .max_by_key(|(score, _)| *score)
@@ -102,11 +180,14 @@ pub fn resolve_latest_github_asset(repo: &str) -> Result<ResolvedReleaseAsset> {
             ))
         })?;
 
+    let checksum_url = find_checksum_asset(&release.assets, &best.name);
+
     Ok(ResolvedReleaseAsset {
         version,
         release_url: release.html_url,
-        asset_name: best.name,
-        asset_url: best.browser_download_url,
+        asset_name: best.name.clone(),
+        asset_url: best.browser_download_url.clone(),
+        checksum_url,
     })
 }
 
