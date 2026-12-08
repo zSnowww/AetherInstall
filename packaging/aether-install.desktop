@@ -6,6 +6,7 @@ GenericName=Portable Application Installer
 Comment=Install, update, and roll back portable Linux apps (.tar.*, .zip, .AppImage)
 Exec=aether-install %f
 Icon=com.aether.AetherInstall
+StartupWMClass=com.aether.AetherInstall
 Terminal=false
 StartupNotify=true
 Categories=System;Utility;PackageManager;
