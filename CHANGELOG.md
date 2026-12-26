@@ -1,5 +1,10 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- Tar extraction now follows links already on disk before writing, so a crafted archive can't chain symlinks to write outside the extraction folder.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added
