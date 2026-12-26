@@ -9,6 +9,7 @@ use crate::xdg;
 use bzip2::read::BzDecoder;
 use chrono::Utc;
 use flate2::read::GzDecoder;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -36,10 +37,55 @@ fn validate_safe_rel_path(raw: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
+/// Resolve `rel` below `dest`, following the symlinks already on disk, and fail if any step leaves
+/// `dest`. Checking each link on its own is not enough: a link can be harmless when read as text and
+/// still escape when its path goes through another link. Components that don't exist yet are kept.
+fn resolve_inside(dest: &Path, rel: &Path) -> Result<PathBuf> {
+    // Same limit Linux applies before returning ELOOP.
+    const MAX_LINKS: usize = 40;
+
+    let unsafe_path = || AetherError::UnsafePath(rel.display().to_string());
+    let push_reversed = |pending: &mut Vec<OsString>, path: &Path| {
+        pending.extend(path.components().rev().map(|c| c.as_os_str().to_owned()));
+    };
+
+    let mut pending = Vec::new();
+    push_reversed(&mut pending, rel);
+    let mut current = dest.to_path_buf();
+    let mut links = 0;
+
+    while let Some(part) = pending.pop() {
+        match Path::new(&part).components().next() {
+            None | Some(Component::CurDir) => {}
+            Some(Component::ParentDir) => {
+                if current == dest {
+                    return Err(unsafe_path());
+                }
+                current.pop();
+            }
+            Some(Component::RootDir | Component::Prefix(_)) => return Err(unsafe_path()),
+            Some(Component::Normal(name)) => {
+                let next = current.join(name);
+                if next.is_symlink() {
+                    links += 1;
+                    if links > MAX_LINKS {
+                        return Err(unsafe_path());
+                    }
+                    push_reversed(&mut pending, &fs::read_link(&next)?);
+                } else {
+                    current = next;
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
 fn safe_unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<()> {
     let mut archive = tar::Archive::new(reader);
     archive.set_preserve_permissions(true);
     archive.set_preserve_mtime(true);
+    let mut links: Vec<PathBuf> = Vec::new();
 
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -47,6 +93,10 @@ fn safe_unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<()> {
         let rel = validate_safe_rel_path(&raw_path)?;
         if rel.as_os_str().is_empty() {
             continue;
+        }
+        // Links extracted earlier must not redirect this entry outside dest.
+        if let Some(parent) = rel.parent() {
+            resolve_inside(dest, parent)?;
         }
         let target_path = dest.join(&rel);
         let entry_type = entry.header().entry_type();
@@ -90,11 +140,14 @@ fn safe_unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<()> {
                 if entry_type.is_symlink() {
                     symlink(&link_target, &target_path)?;
                 } else {
-                    let hard_src = dest.join(validate_safe_rel_path(&link_target)?);
+                    let src_rel = validate_safe_rel_path(&link_target)?;
+                    resolve_inside(dest, &src_rel)?;
+                    let hard_src = dest.join(&src_rel);
                     if hard_src.exists() {
                         fs::hard_link(&hard_src, &target_path)?;
                     }
                 }
+                links.push(rel);
             }
             continue;
         }
@@ -102,7 +155,15 @@ fn safe_unpack_tar<R: Read>(reader: R, dest: &Path) -> Result<()> {
         if let Some(p) = target_path.parent() {
             fs::create_dir_all(p)?;
         }
+        if entry_type.is_dir() {
+            resolve_inside(dest, &rel)?;
+        }
         entry.unpack(&target_path)?;
+    }
+
+    // A link may point through another one that was extracted after it, so check them all again.
+    for rel in &links {
+        resolve_inside(dest, rel)?;
     }
     Ok(())
 }
@@ -736,5 +797,89 @@ mod tests {
         assert!(validate_safe_rel_path(Path::new("../etc/passwd")).is_err());
         assert!(validate_safe_rel_path(Path::new("app/../../evil")).is_err());
         assert!(validate_safe_rel_path(Path::new("/etc/passwd")).is_err());
+    }
+
+    enum Entry<'a> {
+        File(&'a str, &'a str),
+        Symlink(&'a str, &'a str),
+        HardLink(&'a str, &'a str),
+    }
+
+    /// Unpack `entries` into `<tmp>/dest` and return the guard, `dest` and the result.
+    fn unpack(entries: &[Entry]) -> (tempfile::TempDir, PathBuf, Result<()>) {
+        let mut builder = tar::Builder::new(Vec::new());
+        for entry in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o644);
+            header.set_size(0);
+            match entry {
+                Entry::File(path, content) => {
+                    header.set_size(content.len() as u64);
+                    builder
+                        .append_data(&mut header, path, content.as_bytes())
+                        .unwrap();
+                }
+                Entry::Symlink(path, target) => {
+                    header.set_entry_type(tar::EntryType::Symlink);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+                Entry::HardLink(path, target) => {
+                    header.set_entry_type(tar::EntryType::Link);
+                    builder.append_link(&mut header, path, target).unwrap();
+                }
+            }
+        }
+        let data = builder.into_inner().unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let result = safe_unpack_tar(data.as_slice(), &dest);
+        (tmp, dest, result)
+    }
+
+    #[test]
+    fn test_unpack_blocks_write_through_chained_symlinks() {
+        let (tmp, _, result) = unpack(&[
+            Entry::Symlink("a/b/up", "../.."),
+            Entry::Symlink("out", "a/b/up/.."),
+            Entry::File("out/evil.txt", "x"),
+        ]);
+        assert!(matches!(result, Err(AetherError::UnsafePath(_))));
+        assert!(!tmp.path().join("evil.txt").exists());
+    }
+
+    #[test]
+    fn test_unpack_blocks_links_that_end_outside() {
+        // The first link only escapes once the second one exists.
+        let (_tmp, _, result) = unpack(&[
+            Entry::Symlink("out", "a/b/up/.."),
+            Entry::Symlink("a/b/up", "../.."),
+        ]);
+        assert!(matches!(result, Err(AetherError::UnsafePath(_))));
+
+        // A hard link to a symlink moves it to a place where its target means something else.
+        let (_tmp, _, result) = unpack(&[
+            Entry::Symlink("a/b/up", "../.."),
+            Entry::HardLink("up", "a/b/up"),
+        ]);
+        assert!(matches!(result, Err(AetherError::UnsafePath(_))));
+    }
+
+    #[test]
+    fn test_unpack_keeps_links_inside_the_package() {
+        let (_tmp, dest, result) = unpack(&[
+            Entry::File("app/lib/libfoo.so.1", "lib"),
+            Entry::Symlink("app/lib/libfoo.so", "libfoo.so.1"),
+            Entry::Symlink("app/bin/foo", "../lib/libfoo.so"),
+            Entry::Symlink("app/current", "lib"),
+            Entry::File("app/current/extra.txt", "extra"),
+        ]);
+        result.unwrap();
+        assert_eq!(fs::read_to_string(dest.join("app/bin/foo")).unwrap(), "lib");
+        assert_eq!(
+            fs::read_to_string(dest.join("app/lib/extra.txt")).unwrap(),
+            "extra"
+        );
     }
 }
